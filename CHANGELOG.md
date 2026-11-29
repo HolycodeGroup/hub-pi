@@ -2,6 +2,12 @@
 
 The Pi package has its own version line and never shares a release with the Claude Code plugin.
 
+## [0.2.9]
+
+### Added
+
+- **A story from an idea shows its epics specification at claim and records documentation deviations at completion (HH-829).** The claim command renders the parts of the idea's approved epics specification the Hub serves for the story (its epic, rules, acceptance criteria, changes to existing epics, the documents it changes and the link to the whole specification) and the rule "D4 leads, code decides"; the complete command records each place a document follows the code instead of the specification with `work_doc_deviation` before completing.
+
 ## [0.2.8]
 
 - Rebuilt the package; no entry describes a change.
