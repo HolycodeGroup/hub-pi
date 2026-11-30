@@ -2,6 +2,12 @@
 
 The Pi package has its own version line and never shares a release with the Claude Code plugin.
 
+## [0.2.10]
+
+### Changed
+
+- **Adopt and reverse engineer publish every owed document (HH-839).** `/holycode-hub:adopt-project` and `/holycode-hub:reverse-engineer` now finish by writing and publishing each document their result lists in `documents_owed`. They are done only when nothing is owed. `/holycode-hub:publish-doc` names the documents the project still owes.
+
 ## [0.2.9]
 
 ### Added
