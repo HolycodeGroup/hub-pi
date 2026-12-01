@@ -8,6 +8,15 @@ export interface PiUi {
   confirm(title: string, message: string): Promise<boolean>;
   select(title: string, options: string[]): Promise<string | undefined>;
   input(title: string, placeholder?: string): Promise<string | undefined>;
+  /** A TUI component with keyboard focus until it calls `done` (HH-609); absent outside the TUI. */
+  custom?<T>(factory: (tui: { requestRender(): void }, theme: unknown, keybindings: unknown, done: (result: T) => void) => PiCustomComponent): Promise<T>;
+}
+
+/** A focused TUI component (`Component & { handleInput }`): the lines it draws and the keys it reads. */
+export interface PiCustomComponent {
+  render(width: number): readonly string[];
+  invalidate(): void;
+  handleInput(data: string): void;
 }
 
 /** A model in Pi's catalogue (the fields this package reads). */

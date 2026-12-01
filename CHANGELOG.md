@@ -2,6 +2,12 @@
 
 The Pi package has its own version line and never shares a release with the Claude Code plugin.
 
+## [0.2.11]
+
+### Changed
+
+- **Model keys in the OS keychain (HH-609).** `/holycode-hub:models add` asks for a provider's API key in a hidden prompt and stores it in the macOS Keychain, the Windows Credential Manager or the Linux Secret Service; Pi's `auth.json` keeps only the command that reads it, and Pi reads the key from the keychain at start. Where no keychain works, the key goes to Pi's credential file with one warning line. `/holycode-hub:models remove` deletes the key from the keychain and from Pi's file.
+
 ## [0.2.10]
 
 ### Changed

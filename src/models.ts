@@ -1,22 +1,30 @@
 // HH-603 — /holycode-hub:models: the developer adds their own provider key and picks any model in
-// Pi's catalogue (MC-3, MC-7; Confluence "Pi Client — Models and Keys"). Keys stay on the machine:
-// a key is typed into Pi's own `/login` (hidden input, kept in ~/.pi/agent/auth.json by Pi), and
-// nothing here ever reads, writes, prints or sends one. The Hub never sees a key or model traffic.
+// Pi's catalogue (MC-3, MC-7; Confluence "Pi Client — Models and Keys"). Keys stay on the machine and
+// the Hub never sees a key or model traffic.
+//
+// HH-609 — `add` asks for a key provider's key itself, without showing it, and stores it in the
+// operating system's credential store (macOS Keychain, Windows Credential Manager, Linux Secret
+// Service). Pi's auth.json then holds only the `!command` that reads it, which Pi runs when the key is
+// first needed. Where no keychain works, the key goes to Pi's own credential file with one warning
+// line. Nothing here prints, logs or sends a key, and no project file ever holds one.
 //
 //   /holycode-hub:models                         the usable models, the one in use, each one's tier
-//   /holycode-hub:models add [preset]            a preset (or any provider in Pi's catalogue), then
-//                                                Pi's hidden key prompt; local and custom endpoints
-//                                                are configured in Pi's models.json without a key
+//   /holycode-hub:models add [preset]            a preset (or any provider in Pi's catalogue), then a
+//                                                hidden key prompt; local and custom endpoints are
+//                                                configured in Pi's models.json without a key
 //   /holycode-hub:models use <model> [--project] switches the session; --project also stores it
 //                                                as the project default. <model> is provider/model
 //                                                or a short id that names one usable model
 //   /holycode-hub:models test [model]            one tiny request: OK and the time, or the problem
-//   /holycode-hub:models remove <provider>       deletes the stored key (Pi's `auth logout`)
+//   /holycode-hub:models remove <provider>       deletes the key from the keychain and Pi's file
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
+import { writeAuthKey } from './auth-file';
+import { keychainFor, validKey, validProviderId, type Keychain } from './keychain';
 import type { PiApi, PiContext, PiModel } from './pi-types';
 import { readRecommended, tierOf, trailingSegment, type RecommendedList } from './recommended-models';
+import { askSecret } from './secret-input';
 
 export interface Preset {
   readonly id: string;
@@ -179,7 +187,11 @@ export interface ModelsDeps {
   readonly agentDir: string;
   readonly runtimeDir: string;
   readonly packageRoot: string;
+  /** HH-609 — the credential store; null: none on this machine. Defaults to this platform's. */
+  readonly keychain?: Keychain | null;
 }
+
+const keychainOf = (deps: ModelsDeps): Keychain | null => (deps.keychain === undefined ? keychainFor(process.platform) : deps.keychain);
 
 /** The whole /holycode-hub:models command. Every outcome is one notice; nothing throws. */
 export async function runModelsCommand(pi: PiApi, args: string, ctx: PiContext, deps: ModelsDeps): Promise<void> {
@@ -218,8 +230,18 @@ export async function runModelsCommand(pi: PiApi, args: string, ctx: PiContext, 
     case 'remove': {
       const provider = parsed.rest[0];
       if (provider === undefined) return say('Name the provider whose key to delete: /holycode-hub:models remove <provider>.', 'error');
+      if (!validProviderId(provider)) return say(`"${provider}" is not a provider id.`, 'error');
+      // HH-609 — wherever the key is: the keychain entry, then Pi's credential file (its `auth logout`,
+      // which answers 0 even when nothing was stored, so the file is looked at before and after).
+      const keychain = keychainOf(deps);
+      const fromKeychain = keychain !== null && (await keychain.remove(provider).catch(() => false));
+      const hadFileEntry = authEntryExists(deps.agentDir, provider);
       const result = await pi.exec('pi', ['auth', 'logout', provider], { cwd: ctx.cwd, timeout: 30_000 }).catch(() => ({ code: 1, stdout: '', stderr: '' }));
-      return say(result.code === 0 ? `The stored key for ${provider} is deleted.` : `No stored key for ${provider} could be deleted.`, result.code === 0 ? 'info' : 'warning');
+      const fileLeft = authEntryExists(deps.agentDir, provider);
+      if (fileLeft) return say(`Pi's credential file still holds a key entry for ${provider}${fromKeychain ? ` (the key in ${keychain.name} is deleted)` : ''}: run /logout and choose ${provider}.`, 'warning');
+      const where = [fromKeychain ? keychain.name : '', hadFileEntry ? "Pi's credential file" : ''].filter(Boolean);
+      if (where.length === 0) return say(`No stored key for ${provider} was found.`, result.code === 0 ? 'info' : 'warning');
+      return say(`The stored key for ${provider} is deleted from ${where.join(' and ')}.`);
     }
     case 'add':
       return addModel(ctx, parsed.rest[0], deps, list);
@@ -260,5 +282,46 @@ async function addModel(ctx: PiContext, presetId: string | undefined, deps: Mode
     addProviderConfig(deps.agentDir, ENDPOINT_PROVIDER, { baseUrl, api: 'openai-completions', apiKey: `$${ENDPOINT_KEY_ENV}`, models: [{ id: model }] });
     return say(`${ENDPOINT_PROVIDER}/${model} added. Put the endpoint's key in the ${ENDPOINT_KEY_ENV} environment variable (it is never written to a file), run /reload, then /holycode-hub:models test ${ENDPOINT_PROVIDER}/${model}.`);
   }
-  return say(`Run /login ${provider} and choose "API key": Pi asks for the key with hidden input and keeps it in its own credential store (~/.pi/agent/auth.json). Then /holycode-hub:models to pick the model and /holycode-hub:models test to check it.`);
+  const key = await askSecret(ctx, `API key for ${provider}`);
+  if (key !== undefined) return storeKey(ctx, provider as string, key, deps);
+  // Print mode, or a Pi without the TUI prompt: Pi's own /login asks for the key with hidden input.
+  if (!ctx.hasUI || ctx.ui.custom === undefined) {
+    return say(`Run /login ${provider} and choose "API key": Pi asks for the key with hidden input and keeps it in its own credential file (~/.pi/agent/auth.json). Then /holycode-hub:models to pick the model and /holycode-hub:models test to check it.`);
+  }
+}
+
+const AFTER_KEY = 'Then /holycode-hub:models to pick the model (/reload first if it is not listed) and /holycode-hub:models test to check it.';
+
+/**
+ * HH-609 — keeps the key in the keychain and points Pi's credential at it; without a keychain, keeps
+ * it in Pi's credential file with one warning line. The key itself is never part of a message.
+ */
+async function storeKey(ctx: PiContext, provider: string, key: string, deps: ModelsDeps): Promise<void> {
+  const say = (message: string, level: 'info' | 'warning' | 'error' = 'info') => ctx.ui.notify(message, level);
+  if (!validProviderId(provider)) return say(`"${provider}" is not a provider id.`, 'error');
+  if (!validKey(key)) return say('That is not an API key (8–512 characters, no spaces, quotes or backslashes). Nothing was stored.', 'error');
+  const authFile = path.join(deps.agentDir, 'auth.json');
+  const keychain = keychainOf(deps);
+  // Pi keeps a resolved key for the life of its process: a replaced key takes effect after a restart.
+  const restart = authEntryExists(deps.agentDir, provider) ? ` ${provider} already had a key: restart Pi so this session uses the new one.` : '';
+  let inKeychain = false;
+  try {
+    inKeychain = keychain !== null && (await keychain.store(provider, key));
+    if (inKeychain) {
+      await writeAuthKey(deps.agentDir, provider, `!${keychain!.readCommand(provider)}`);
+      return say(`The key for ${provider} is in ${keychain!.name}; Pi reads it from there at start (${authFile} holds only the command that reads it).${restart} ${AFTER_KEY}`);
+    }
+    // A store that failed its read-back may have left an entry behind; the file now holds the key.
+    if (keychain !== null) await keychain.remove(provider).catch(() => false);
+    await writeAuthKey(deps.agentDir, provider, key);
+  } catch (error) {
+    if (inKeychain) await keychain!.remove(provider).catch(() => false);
+    return say(`The key for ${provider} was not stored: ${error instanceof Error ? error.message : String(error)}`, 'error');
+  }
+  say(`No system keychain is available here — the key for ${provider} is in Pi's credential file ${authFile} (readable by you only).${restart} ${AFTER_KEY}`, 'warning');
+}
+
+/** Whether Pi's auth.json holds a credential for `provider` (only the entry's presence is read). */
+function authEntryExists(agentDir: string, provider: string): boolean {
+  return Object.hasOwn(readJson(path.join(agentDir, 'auth.json')), provider);
 }
