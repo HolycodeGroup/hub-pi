@@ -26,25 +26,38 @@
 //
 // Invariants (tested in __tests__/apply-rule-deltas.test.ts):
 //   - a project delta path must be `.project-management/rules/<flat name>.md` (or a repository's
-//     own `stack-adapter.<name>.md`, HH-480)
+//     own `stack-adapter.<name>.md`, HH-480, or a custom rule
+//     `custom/[<folder>/…]<name>.md`, HH-857 — up to four folders, created as needed)
 //     AND resolve inside that directory under the project root, and its sha256
 //     must be the sha256 of its body — else REFUSED (nothing written);
 //   - a project file whose CURRENT sha256 is neither the recorded one nor the
 //     incoming one is an UNSYNCED LOCAL EDIT: it is NEVER overwritten — skipped,
 //     listed under `project.conflicts`, exit 1 — the user runs /holycode-hub:sync first;
-//   - a `project.removed` path only DROPS the `.versions.json` record — a
-//     customer file is never deleted by this script (v1 has no delete);
+//   - a `project.removed` path only DROPS the `.versions.json` record — "not part of
+//     your view" (another repository's stack adapter, HH-480); the file stays;
+//   - a `project.deleted` path (HH-860 — the rule was deleted on the Hub; sent only to a
+//     client declaring RULE_DELETIONS) DELETES the file and its record, and the custom
+//     folders it leaves empty — unless the file holds an unsynced local edit (its sha256
+//     is not the recorded one): then it stays, listed under `project.conflicts`, exit 1;
 //   - NEVER a network call; prints one JSON line
-//     { project: { written, dropped, refused, conflicts: [path] } }.
+//     { project: { written, dropped, deleted, refused, conflicts: [path] } }.
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, readSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 // A flat name, or a repository's own stack adapter `stack-adapter.<name>.md` (HH-480).
 const RULE_PATH = /^(?:[A-Za-z0-9][A-Za-z0-9-]*|stack-adapter\.[a-z0-9][a-z0-9-]{0,62})\.md$/;
+// HH-857 — a custom rule: `custom/`, up to four folders, then `<name>.md`; every segment starts
+// with a letter or digit, a name holds single dots only (no leading dot, no `..`, no backslash).
+// The Hub's contracts/custom-rules.ts holds the same pattern (and refuses Windows device names).
+// Folders hold no dot, so a folder can never share a name with a rule file.
+const CUSTOM_FOLDER = '[A-Za-z0-9][A-Za-z0-9_-]*';
+const CUSTOM_NAME = `${CUSTOM_FOLDER}(?:\\.[A-Za-z0-9_-]+)*`;
+const CUSTOM_RULE_PATH = new RegExp(`^custom/(?:${CUSTOM_FOLDER}/){0,4}${CUSTOM_NAME}\\.md$`);
+const CUSTOM_RULE_PATH_MAX_LENGTH = 200;
 /** The project tier's home inside the customer repo (US-019). */
 const PROJECT_RULES_DIR = '.project-management/rules/';
 const VERSIONS_FILE = '.versions.json';
@@ -94,22 +107,74 @@ function writeVersions(rulesDir, versions) {
 function resolveProjectRule(rulesDir, relPath) {
   if (typeof relPath !== 'string' || !relPath.startsWith(PROJECT_RULES_DIR)) return null;
   const name = relPath.slice(PROJECT_RULES_DIR.length);
-  if (!RULE_PATH.test(name)) return null;
+  const custom = relPath.length <= CUSTOM_RULE_PATH_MAX_LENGTH && CUSTOM_RULE_PATH.test(name);
+  if (!custom && !RULE_PATH.test(name)) return null;
   const target = path.resolve(rulesDir, name);
-  return target.startsWith(rulesDir + path.sep) && path.dirname(target) === rulesDir
-    ? target
-    : null;
+  if (!target.startsWith(rulesDir + path.sep)) return null;
+  // A fixed rule sits directly in the rules folder; a custom rule anywhere under its custom/ folder.
+  if (custom) return target.startsWith(path.join(rulesDir, 'custom') + path.sep) ? target : null;
+  return path.dirname(target) === rulesDir ? target : null;
+}
+
+/** Do two existing paths name one file (a case-insensitive disk folds `Naming.md` and `naming.md`)? */
+function sameFile(a, b) {
+  const first = statSync(a);
+  const second = statSync(b);
+  return first.dev === second.dev && first.ino === second.ino;
+}
+
+/** HH-860 — removes the custom folders a deleted rule left empty, up to (never including) custom/. */
+function pruneEmptyCustomFolders(rulesDir, target) {
+  const customDir = path.join(rulesDir, 'custom');
+  for (let dir = path.dirname(target); dir.startsWith(customDir + path.sep); dir = path.dirname(dir)) {
+    if (readdirSync(dir).length > 0) return;
+    rmdirSync(dir);
+  }
+}
+
+/**
+ * HH-860 — applies `project.deleted`: deletes each file and its record, unless it holds an
+ * unsynced local edit (kept, listed as a conflict). Returns whether `.versions.json` changed.
+ */
+function applyDeletions(deleted, rulesDir, versions, summary, changedPaths) {
+  let mutated = false;
+  // A rename that changes only letter case: on macOS and Windows the new file IS the old one, so
+  // deleting the old path would delete the rule just written (or the local copy a conflict kept) —
+  // drop the old record only.
+  const changedFiles = changedPaths.map((relPath) => resolveProjectRule(rulesDir, relPath)).filter((file) => file !== null && existsSync(file));
+  const isChangedFile = (target) => changedFiles.some((file) => sameFile(file, target));
+  for (const relPath of deleted) {
+    const target = resolveProjectRule(rulesDir, relPath);
+    if (target === null) {
+      summary.refused += 1;
+      continue;
+    }
+    if (existsSync(target) && !isChangedFile(target)) {
+      if (sha256(readFileSync(target, 'utf8')) !== versions[relPath]?.sha256) {
+        summary.conflicts.push(relPath); // unsynced local edit — never deleted
+        continue;
+      }
+      unlinkSync(target);
+      pruneEmptyCustomFolders(rulesDir, target);
+    }
+    if (relPath in versions) {
+      delete versions[relPath];
+      mutated = true;
+    }
+    summary.deleted += 1;
+  }
+  return mutated;
 }
 
 /**
  * Applies `rule_deltas.project` under `<projectRoot>/.project-management/rules/`
- * (module header). Never overwrites an unsynced local edit; never deletes.
+ * (module header). Never overwrites or deletes an unsynced local edit.
  */
 export function applyProjectDeltas(project, projectRoot) {
   const rulesDir = path.resolve(projectRoot, PROJECT_RULES_DIR);
   mkdirSync(rulesDir, { recursive: true });
   const versions = readVersions(rulesDir);
-  const summary = { written: 0, dropped: 0, refused: 0, conflicts: [] };
+  const summary = { written: 0, dropped: 0, deleted: 0, refused: 0, conflicts: [] };
   let mutated = false;
 
   for (const entry of project.changed) {
@@ -127,6 +192,7 @@ export function applyProjectDeltas(project, projectRoot) {
         continue;
       }
     }
+    mkdirSync(path.dirname(target), { recursive: true });
     writeFileSync(target, entry.body, 'utf8');
     versions[entry.path] = { version: entry.version, sha256: entry.sha256 };
     summary.written += 1;
@@ -144,6 +210,11 @@ export function applyProjectDeltas(project, projectRoot) {
       mutated = true;
     }
   }
+
+  // Every path this delta names as changed, written or not (a conflict skipped it): none of them may
+  // be removed through a deletion of another spelling of the same file.
+  const named = project.changed.map((entry) => entry?.path).filter((relPath) => typeof relPath === 'string');
+  if (Array.isArray(project.deleted) && applyDeletions(project.deleted, rulesDir, versions, summary, named)) mutated = true;
 
   if (mutated) writeVersions(rulesDir, versions);
   return summary;

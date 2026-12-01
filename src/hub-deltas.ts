@@ -1,5 +1,9 @@
 // HH-673 — the extension applies the deltas of a Hub work_sync / work_claim result itself, so their
-// payload never passes through the model.
+// payload never passes through the model. HH-865 — and the `rule_deltas` of each work_rules part (a
+// claim answers at most 24 KiB of rule bodies to a client holding custom rules and says when more
+// are waiting); the summary then says so, because the delta it replaces carried the flag. HH-866 —
+// likewise the command cards and guidance a claim or work_sync part held back (`more: true` on
+// `command_deltas` / `guidance_deltas`, fetched with work_sync): the summary says more are waiting.
 //
 // The commands used to tell the model to pipe `command_deltas` (every framework card), the guidance
 // bodies and the project rule files into the apply scripts. That put the whole payload into the
@@ -19,6 +23,19 @@ import type { PiToolResultEvent } from './pi-types';
 
 const WORK_SYNC = piToolName('work_sync');
 const WORK_CLAIM = piToolName('work_claim');
+const WORK_RULES = piToolName('work_rules');
+
+/** HH-865 — the tools whose results carry deltas the extension applies. */
+const DELTA_TOOLS: ReadonlySet<string> = new Set([WORK_SYNC, WORK_CLAIM, WORK_RULES]);
+
+/** HH-865 — what the summary adds when the Hub held more project rules back. */
+export const MORE_RULES = 'more rules are waiting — call work_rules for the next part';
+
+/** HH-866 — what a summary adds when the Hub held more command cards back. */
+export const MORE_CARDS = 'more cards are waiting — call work_sync for the next part';
+
+/** HH-866 — what a summary adds when the Hub held more guidance back. */
+export const MORE_GUIDANCE = 'more guidance is waiting — call work_sync for the next part';
 
 /** The prefix of every summary the extension leaves in a delta's place. */
 export const APPLIED = 'applied by the extension:';
@@ -28,11 +45,17 @@ interface CardDeltas {
   changed: unknown[];
   removed: unknown[];
   manifest_sha256?: string;
+  /** HH-866 — more files of this tier wait behind this part. */
+  more?: unknown;
 }
 
 interface ProjectDeltas {
   changed: unknown[];
   removed: unknown[];
+  /** HH-860 — rules deleted on the Hub (only when the claim declared RULE_DELETIONS). */
+  deleted?: unknown[];
+  /** HH-865 — more rules wait behind this part. */
+  more?: unknown;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -78,10 +101,11 @@ export function fullHubResult(event: Pick<PiToolResultEvent, 'content' | 'struct
 
 const isCardDeltas = (value: unknown): value is CardDeltas => isObject(value) && Array.isArray(value.changed) && Array.isArray(value.removed);
 
-function cardSummary(deltas: unknown, cacheDir: string): string {
+function cardSummary(deltas: unknown, cacheDir: string, moreWaiting: string): string {
   if (!isCardDeltas(deltas)) return `${NOT_APPLIED} not a deltas object`;
   const s = applyCommandDeltas(deltas, cacheDir);
-  return `${APPLIED} written ${s.written}, removed ${s.removed}, promoted ${s.promoted}, refused ${s.refused}, skipped ${s.skipped}`;
+  const more = deltas.more === true ? `; ${moreWaiting}` : '';
+  return `${APPLIED} written ${s.written}, removed ${s.removed}, promoted ${s.promoted}, refused ${s.refused}, skipped ${s.skipped}${more}`;
 }
 
 function ruleSummary(deltas: unknown, projectRoot: string): string {
@@ -90,7 +114,8 @@ function ruleSummary(deltas: unknown, projectRoot: string): string {
   if (!isCardDeltas(project)) return isCardDeltas(deltas) ? `${APPLIED} nothing to apply` : `${NOT_APPLIED} not a rule_deltas object`;
   const s = applyRuleDeltas(project as ProjectDeltas, projectRoot).project;
   const conflicts = s.conflicts.length === 0 ? 'none' : `${s.conflicts.join(', ')} (unsynced local edits, not overwritten — run /holycode-hub:sync)`;
-  return `${APPLIED} written ${s.written}, dropped ${s.dropped}, refused ${s.refused}, conflicts ${conflicts}`;
+  const more = (project as ProjectDeltas).more === true ? `; ${MORE_RULES}` : '';
+  return `${APPLIED} written ${s.written}, dropped ${s.dropped}, deleted ${s.deleted}, refused ${s.refused}, conflicts ${conflicts}${more}`;
 }
 
 function applied(owner: JsonObject, key: string, apply: (deltas: unknown) => string): boolean {
@@ -111,21 +136,22 @@ export interface ApplyPlaces {
 }
 
 /**
- * Applies the deltas of a successful Hub work_sync / work_claim result and returns the text the
+ * Applies the deltas of a successful Hub work_sync / work_claim / work_rules result and returns the text the
  * model gets instead: the same result with each delta replaced by its one-line summary. Undefined
  * for any other tool, a failed call, or a result that carries no delta.
  */
 export function applyHubDeltas(event: PiToolResultEvent, places: ApplyPlaces): string | undefined {
-  if (event.isError === true || (event.toolName !== WORK_SYNC && event.toolName !== WORK_CLAIM)) return undefined;
+  if (event.isError === true || !DELTA_TOOLS.has(event.toolName)) return undefined;
   const result = fullHubResult(event);
   if (result === undefined) return undefined;
   const owner = event.toolName === WORK_CLAIM ? result.directive : result;
   if (!isObject(owner)) return undefined;
-  const cards = (cache: string) => (deltas: unknown) => cardSummary(deltas, path.join(places.runtimeDir, cache));
+  const cards = (cache: string, moreWaiting: string) => (deltas: unknown) =>
+    cardSummary(deltas, path.join(places.runtimeDir, cache), moreWaiting);
   const touched = [
     applied(owner, 'rule_deltas', (deltas) => ruleSummary(deltas, places.projectRoot)),
-    applied(owner, 'command_deltas', cards('commands-cache')),
-    applied(owner, 'guidance_deltas', cards('guidance-cache')),
+    applied(owner, 'command_deltas', cards('commands-cache', MORE_CARDS)),
+    applied(owner, 'guidance_deltas', cards('guidance-cache', MORE_GUIDANCE)),
   ];
   return touched.some(Boolean) ? JSON.stringify(result) : undefined;
 }

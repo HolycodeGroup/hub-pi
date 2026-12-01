@@ -2,6 +2,22 @@
 
 The Pi package has its own version line and never shares a release with the Claude Code plugin.
 
+## [0.3.0]
+
+### Added
+
+- **Custom rules (HH-857).** The Pi client writes the team's custom rules under `.project-management/rules/custom/` (subfolders included), lists them in the session banner, and its claim declares that it can hold them.
+- **Deleted project rules (HH-860).** The extension deletes the rule files a teammate deleted on the Hub (never one with an unsynced local edit) and reports them in its summary; the sync card sends deleted and renamed rules and explains the 409 for a rule deleted on the Hub.
+- **Front matter for custom rules (HH-861).** The session banner and the claim, verify and sync cards tell the agent to apply a custom rule with `applies_to` only to changes touching matching files, to treat `level: must` as binding and `level: should` as a recommendation, and explain a refused front matter or an unknown repository at sync.
+- **Rules at verify (HH-862).** The verify card assembles the advisory `project_rules` declaration — rules read and applied, `must` rules followed, and each one not followed with the reason — from `.project-management/rules/`.
+- **Rules from your code (HH-863).** New command `/holycode-hub:extract-patterns`: proposes project rules from the conventions that repeat in your repository, scanned locally, each with its evidence files; the ones you confirm are written to `.project-management/rules/custom/` and synced.
+
+### Changed
+
+- **Project rules never lower a gate (HH-858).** The session banner, the claim and verify cards and the AGENTS.md block say that project rules win over Hub guidance on style and conventions and may tighten, never lower, a gate criterion.
+- **Project rules in parts (HH-865).** The extension also applies the rule part of each `work_rules` result and its summary says when more rules are waiting; the claim card then calls `work_rules` again until the last part has landed.
+- **Command cards and guidance in parts (HH-866).** The extension applies the card and guidance parts of each `work_sync` result and its summary says when more cards or more guidance are waiting; the claim card and `/holycode-hub:sync-commands` then call `work_sync` again until the last part has landed, at most ten times.
+
 ## [0.2.11]
 
 ### Changed

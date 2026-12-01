@@ -38,7 +38,7 @@ In print or JSON mode (no dialogs), the session start names `/holycode-hub:login
 ## Commands
 
 Every command of the Claude Code plugin works in Pi under the same name — `/holycode-hub:claim`,
-`/holycode-hub:verify`, `/holycode-hub:complete` and the rest (32, plus `/holycode-hub:login`). They
+`/holycode-hub:verify`, `/holycode-hub:complete` and the rest (33, plus `/holycode-hub:login`). They
 are rendered from the shared command definitions (`packages/hub-client-core/src/command-spec.mjs`,
 read only) into `commands/`, with the same Hub tools and arguments. The few Pi-only wordings (reload
 Pi instead of restarting Claude Code, the Pi sign-in) are listed in one file,

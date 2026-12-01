@@ -1,5 +1,5 @@
 <!-- holycode-hub:start -->
-<!-- holycode-hub:block-version: 5 -->
+<!-- holycode-hub:block-version: 7 -->
 ## Holycode Hub workflow
 
 This repository is linked to a Holycode Hub project — the Hub holds the backlog, estimates and
@@ -10,9 +10,12 @@ Work loop (one story at a time), via the `holycode-hub` MCP server:
 
 1. **Claim**: `work_claim { project_id, story_id }` — returns the story, acceptance criteria,
    gate criteria, an 8-hour lease, and rule/command deltas.
-2. **Read the project rules** — every Markdown file in `.project-management/rules/` (the claim's
-   `directive.project_rules` lists the ones the Hub holds). Apply them while implementing and
-   verifying; on a conflict the project rules win over Hub guidance.
+2. **Read the project rules** — every Markdown file in `.project-management/rules/`, its `custom/`
+   folder included (the claim's `directive.project_rules` lists the ones the Hub holds). Apply them
+   while implementing and verifying; they win over Hub guidance on style and conventions and may
+   add to or tighten a gate criterion, never lower one. A custom rule's front matter limits it:
+   apply it only when your change touches a file matching its `applies_to` globs; `level: must` is
+   binding, `level: should` a recommendation you may depart from with a reason.
 3. **Implement locally** — code never leaves this machine.
 4. **Verify**: `work_verify { project_id, story_id, evidence }` — the Hub adjudicates the gate.
 5. **Complete**: `work_complete { project_id, story_id, commit_sha }` — or `work_release` to

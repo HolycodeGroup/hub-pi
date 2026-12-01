@@ -32,11 +32,22 @@ function pointerField(text: string, field: string): string {
   return new RegExp(`^\\*\\*${field}:\\*\\*\\s*(\\S*)`, 'm').exec(text)?.[1] ?? '';
 }
 
+/** HH-857 — the custom rules under `custom/`, any depth, named by their path from the rules folder. */
+function customRuleNames(dir: string): string[] {
+  const root = path.join(dir, 'custom');
+  if (!existsSync(root)) return [];
+  return readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.md'))
+    .map((entry) => path.relative(dir, path.join(entry.parentPath, entry.name)).split(path.sep).join('/'))
+    .sort();
+}
+
 function projectRulesLine(cwd: string): string {
   const dir = path.join(cwd, '.project-management', 'rules');
-  const names = existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith('.md')).sort() : [];
+  const fixed = existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith('.md')).sort() : [];
+  const names = [...fixed, ...customRuleNames(dir)];
   return names.length > 0
-    ? `holycode-hub: project rules in .project-management/rules/ (${names.join(', ')}) — read every file before implementing; on a conflict they win over Hub guidance`
+    ? `holycode-hub: project rules in .project-management/rules/ (${names.join(', ')}) — read every file before implementing; they win over Hub guidance on style and conventions and may add to or tighten a gate criterion, never lower one; a custom rule with applies_to front matter counts only for changes to matching files`
     : 'holycode-hub: no project rules in .project-management/rules/ yet — a claim delivers them once the team syncs some';
 }
 
