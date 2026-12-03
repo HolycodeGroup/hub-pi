@@ -2,6 +2,13 @@
 
 The Pi package has its own version line and never shares a release with the Claude Code plugin.
 
+## [0.3.1]
+
+### Added
+
+- **Adopt and reverse engineer send the product understanding (HH-844).** When the Hub's result asks for it, `/holycode-hub:adopt-project` and `/holycode-hub:reverse-engineer` collect the product data by the `product-understanding` guidance and send it with `project_product_understanding`, as in the Claude Code client; the project's stories can be claimed once it is sent.
+- **Protected-text refusals point at the words to change (HH-869).** The plan, add-scope, add-bug, publish-doc and code-review-tickets commands show the Hub's message, which names the field, the line and the columns of the text it cannot store, and reword only that part.
+
 ## [0.3.0]
 
 ### Added
