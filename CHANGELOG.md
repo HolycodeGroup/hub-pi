@@ -2,6 +2,12 @@
 
 The Pi package has its own version line and never shares a release with the Claude Code plugin.
 
+## [0.3.2]
+
+### Changed
+
+- **Pi: the session start names your model's place on the recommended list without a warning (HH-758).** An experimental or unlisted model now gets one plain line ("allowed; experimental on the recommended list", "allowed; not on the recommended list") instead of a "not measured" warning; no model set, or a list not loaded yet, is still reported. The Certified tier is withdrawn: the list has Supported and Experimental only, and a list saved from an older Hub that still says Certified reads as Supported, so the session starts without an error. The bundled copy of the list carries the new notes and version.
+
 ## [0.3.1]
 
 ### Added

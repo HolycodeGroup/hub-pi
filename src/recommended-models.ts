@@ -2,10 +2,15 @@
 // the commands save the latest answer into `~/.holycode-hub/pi/models.json` (scripts/save-models.mjs),
 // and the package ships a copy (`models/recommended-models.json`, a byte copy of the Hub's file) for
 // when the Hub has not answered yet. The preset shortcuts and the session-start tier read it here.
+//
+// HH-758 — the list has two tiers, SUPPORTED and EXPERIMENTAL: Holycode's judgement, information
+// only. A list saved from an older Hub may still say CERTIFIED; it reads as SUPPORTED.
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
-export type ModelTier = 'CERTIFIED' | 'SUPPORTED' | 'EXPERIMENTAL';
+import { knownTier } from '../scripts/save-models.mjs';
+
+export type ModelTier = 'SUPPORTED' | 'EXPERIMENTAL';
 
 export interface RecommendedModel {
   readonly provider: string;
@@ -23,18 +28,12 @@ export interface RecommendedList {
   readonly source: 'hub' | 'bundled';
 }
 
-const TIERS = new Set<string>(['CERTIFIED', 'SUPPORTED', 'EXPERIMENTAL']);
+/** A list entry's tier as this client knows it — the one mapping lives in save-models.mjs (HH-758). */
+export { knownTier };
 
 function isModel(value: unknown): value is RecommendedModel {
   const m = value as Partial<RecommendedModel> | null;
-  return (
-    m !== null &&
-    typeof m === 'object' &&
-    typeof m.provider === 'string' &&
-    typeof m.model === 'string' &&
-    typeof m.tier === 'string' &&
-    TIERS.has(m.tier)
-  );
+  return m !== null && typeof m === 'object' && typeof m.provider === 'string' && typeof m.model === 'string' && knownTier(m.tier) !== undefined;
 }
 
 /** Parses a work_models answer (or the bundled file); null when it is not one. */
@@ -45,7 +44,7 @@ export function parseRecommended(text: string): Omit<RecommendedList, 'source'> 
     const allowed = parsed.policy?.allowed_providers;
     return {
       version: parsed.version,
-      models: parsed.models,
+      models: parsed.models.map((m: RecommendedModel) => ({ ...m, tier: knownTier(m.tier) as ModelTier })),
       allowedProviders: Array.isArray(allowed) && allowed.every((p) => typeof p === 'string') ? allowed : null,
     };
   } catch {

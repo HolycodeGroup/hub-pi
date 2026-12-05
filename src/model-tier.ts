@@ -10,7 +10,7 @@ import path from 'node:path';
 
 import { saveModels } from '../scripts/save-models.mjs';
 import { piToolName } from './hub-calls';
-import { findListed } from './recommended-models';
+import { findListed, knownTier } from './recommended-models';
 import type { TierLabel } from './session-banner';
 
 /** How old the saved list may get before the session start asks for a fresh one. */
@@ -37,8 +37,6 @@ export function saveWorkModelsResult(runtimeDir: string, toolName: string, conte
   return false;
 }
 
-const TIERS = new Set(['CERTIFIED', 'SUPPORTED', 'EXPERIMENTAL']);
-
 export function savedTier(runtimeDir: string, provider: string, model: string): TierLabel {
   const file = path.join(runtimeDir, 'models.json');
   if (!existsSync(file)) return 'UNKNOWN';
@@ -47,7 +45,8 @@ export function savedTier(runtimeDir: string, provider: string, model: string): 
     if (!Array.isArray(list.models)) return 'UNKNOWN';
     const found = findListed(list.models, provider, model);
     if (found === undefined) return 'NOT_LISTED';
-    return typeof found.tier === 'string' && TIERS.has(found.tier) ? (found.tier as TierLabel) : 'UNKNOWN';
+    // HH-758 — an older Hub's CERTIFIED reads as SUPPORTED.
+    return knownTier(found.tier) ?? 'UNKNOWN';
   } catch {
     return 'UNKNOWN';
   }

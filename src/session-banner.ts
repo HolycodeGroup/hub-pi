@@ -2,7 +2,7 @@
 // (packages/client-claude-code/hooks/session-start.sh, read as the reference, not edited): the git
 // conventions, the link state from the pointer file, the project rule files to read and a stale
 // AGENTS.md Hub block warning — plus the Pi lines: the Hub the session talks to (HH-672) and the
-// model in use and its tier. Never a network call, never a reason to stop the session.
+// model in use and its place on the recommended list. Never a network call, never a reason to stop the session.
 // HH-690: the model still gets every line; the chat draws `bannerSummary` (at most two lines).
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -60,20 +60,23 @@ function staleBlockLine(cwd: string, shippedBlock: string): string | null {
   return null;
 }
 
-export type TierLabel = 'CERTIFIED' | 'SUPPORTED' | 'EXPERIMENTAL' | 'NOT_LISTED' | 'UNKNOWN';
+export type TierLabel = 'SUPPORTED' | 'EXPERIMENTAL' | 'NOT_LISTED' | 'UNKNOWN';
 
-/** The model line: the tier, with a warning for an Experimental, unlisted or unknown model. */
+/**
+ * The model line: the model and its place on the recommended list (HH-758 — neutral for every tier:
+ * any model is allowed, the list is information only). A missing model and a list not loaded yet
+ * are still reported.
+ */
 export function modelLine(model: { provider: string; id: string } | undefined, tier: TierLabel): string {
   if (model === undefined) return 'holycode-hub: no model set — run /holycode-hub:models add';
   const name = `${model.provider}/${model.id}`;
   switch (tier) {
-    case 'CERTIFIED':
     case 'SUPPORTED':
-      return `holycode-hub: model ${name} — ${tier.toLowerCase()} on the recommended list`;
+      return `holycode-hub: model ${name} — supported on the recommended list`;
     case 'EXPERIMENTAL':
-      return `holycode-hub: warning — model ${name} is experimental on the recommended list (not yet measured)`;
+      return `holycode-hub: model ${name} — allowed; experimental on the recommended list`;
     case 'NOT_LISTED':
-      return `holycode-hub: warning — model ${name} is not on the recommended list (allowed; not measured by Holycode)`;
+      return `holycode-hub: model ${name} — allowed; not on the recommended list`;
     default:
       return `holycode-hub: warning — model ${name}: tier unknown until the Hub's recommended list is loaded (/holycode-hub:models)`;
   }
@@ -128,20 +131,25 @@ function linkSummary(input: BannerInput): string {
   return input.hub === undefined ? `holycode-hub: linked to project ${projectId} at ${pointerField(text, 'Hub URL') || '<hub-url>'}` : `holycode-hub: linked to project ${projectId}${hub}`;
 }
 
-/** The one warning worth a line in the chat, the loudest first; null when there is none. */
+/**
+ * The one line worth a second line in the chat, the loudest first; null when there is none. HH-758:
+ * an experimental or unlisted model is no warning — its neutral line shows only when nothing else does.
+ */
 function summaryWarning(input: BannerInput, extraWarnings: readonly string[]): string | null {
   if (input.hub?.expected !== undefined) return hubWarning(input.hub);
   if (extraWarnings.length > 0) return extraWarnings[0] as string;
-  if (input.model === undefined || (input.tier !== 'CERTIFIED' && input.tier !== 'SUPPORTED')) return modelLine(input.model, input.tier);
+  if (input.model === undefined || input.tier === 'UNKNOWN') return modelLine(input.model, input.tier);
   const stale = staleBlockLine(input.cwd, input.shippedBlock);
   // Only a linked project's banner names a stale block.
-  return stale !== null && sessionBanner(input).includes(stale) ? stale : null;
+  if (stale !== null && sessionBanner(input).includes(stale)) return stale;
+  return input.tier === 'SUPPORTED' ? null : modelLine(input.model, input.tier);
 }
 
 /**
  * HH-690 — what the chat shows of the banner by default: the link state and the Hub in one line, and
- * a second line only for a warning (wrong Hub, another tool in this folder, the model's tier, a stale
- * AGENTS.md block). The git conventions and the project rules line reach the model in the full banner.
+ * a second line only for a warning (wrong Hub, another tool in this folder, no model or an unloaded
+ * list, a stale AGENTS.md block) or, with none, the place on the list of an experimental or unlisted
+ * model. The git conventions and the project rules line reach the model in the full banner.
  */
 export function bannerSummary(input: BannerInput, extraWarnings: readonly string[] = []): string[] {
   const warning = summaryWarning(input, extraWarnings);
