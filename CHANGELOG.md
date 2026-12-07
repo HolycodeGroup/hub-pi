@@ -2,6 +2,12 @@
 
 The Pi package has its own version line and never shares a release with the Claude Code plugin.
 
+## [0.3.3]
+
+### Fixed
+
+- **Developers update existing stories from client documents (HH-1023).** `process-client-docs` reads the stored description and acceptance criteria of each matching story with `project_stories_text` (now open to developers) and offers the update from that text; `add-scope edit` reads the current text before rewriting it; neither ever overwrites a description it could not read. `assign-repositories` reads the text as a developer too.
+
 ## [0.3.2]
 
 ### Changed
