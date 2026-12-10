@@ -60,7 +60,7 @@ import { COMMAND_MESSAGE_TYPE, sendCommand } from '../src/command-dispatch';
 import { commandsToRegister, type PiCommandFile } from '../src/commands';
 import { askTool, subagentTool } from '../src/agent-tools';
 import { copyIntoClaimedWorktree } from '../src/claim-worktree';
-import { claudeToolName, effortGuardReason, forgetSessionModel, recordAssistantUsage, recordEvent, sessionStartEffortNote, type AssistantUsage } from '../src/effort';
+import { afterCompleteEffortNote, claudeToolName, effortGuardReason, forgetSessionModel, recordAssistantUsage, recordEvent, sessionStartEffortNote, type AssistantUsage } from '../src/effort';
 import { hubCallRenderer } from '../src/hub-call-render';
 import { piToolName, tagClientKind } from '../src/hub-calls';
 import { applyHubDeltas } from '../src/hub-deltas';
@@ -250,15 +250,19 @@ export default function holycodeHub(pi: PiApi): void {
     const patch = applyDeltas(original, runtimeDir, ctx.cwd);
     const result: PiToolResultEvent = patch === undefined ? original : { ...original, content: patch.content };
     beat(ctx.cwd);
-    const undelivered = recordEvent(ctx.cwd, {
+    const hookEvent = {
       hook_event_name: 'PostToolUse',
       tool_name: claudeToolName(result.toolName),
       tool_input: result.input,
       tool_response: { content: result.content ?? [] },
       tool_failed: result.isError === true,
-    });
+    };
+    const undelivered = recordEvent(ctx.cwd, hookEvent);
     // HH-700 — effort a work_complete left behind is not recorded; say so, in the engine's own words.
     if (undelivered !== null) ctx.ui.notify(undelivered, 'warning');
+    // HH-1082 — a re-claimed story's time from before this claim: one quiet work_progress, asked of the model.
+    const lateEffort = afterCompleteEffortNote(ctx.cwd, hookEvent);
+    if (lateEffort !== null) pi.sendMessage({ customType: EFFORT_NOTE_TYPE, content: lateEffort, display: false }, { deliverAs: 'followUp' });
     if (!isWorker) followStandingOrder(coordinator, result);
     if (result.isError === true) return undefined;
     try {

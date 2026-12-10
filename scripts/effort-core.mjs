@@ -36,7 +36,8 @@
 // claimed story checks the call: when it lacks pending segments or the model usage, the hook refuses
 // it ONCE with the exact fields to add (a documented deny; it never approves or widens a permission),
 // and the agent repeats the call with them; a human_ms / ai_ms estimate goes when measured segments
-// go along. A second attempt is never refused, so nothing loops. After a work_complete, a PostToolUse
+// go along. A second attempt is never refused, so nothing loops: the once-only mark is kept per tool
+// and story until that call succeeds (HH-1082 — switching between worktrees no longer clears it). After a work_complete, a PostToolUse
 // hook says so visibly when measured effort still did not travel with it (the Hub accepts it only up
 // to completion) instead of losing it silently. Counts and timestamps only, as before.
 //
@@ -57,8 +58,14 @@
 // Hub accepts it from the story's completer for 7 days and merges it by time, so a repeat is harmless.
 // A sent story leaves `unsent`; a refusal (another person's story, past the window, a bad segment)
 // drops it quietly, and so does the third failed attempt; "not completed yet" (FORBIDDEN_CLAIM) keeps
-// it for a later session start. A new claim of an unsent story takes its
-// time back into the story.
+// it for a later session start.
+//
+// A re-claimed story (HH-1082): the Hub takes on work_verify / work_complete only segments inside the
+// current claim's lease window, so a new claim of an unsent story does NOT take its earlier time back
+// into the story — the hook would demand segments the Hub refuses. That time stays unsent: it is not
+// asked for at session start while the story is claimed again here (the Hub would refuse it before
+// completion), and right after the story's successful work_complete the PostToolUse hook hands the
+// agent the work_progress call that delivers it (the Hub accepts its completer's late effort, HH-681).
 //
 // The model without a claim (HH-593): project_reverse_engineer and project_adopt run without a claimed
 // story, so `usage` prints `[]` there. `model` reads the model of the session's latest assistant
@@ -126,9 +133,12 @@ export function emptyState() {
   return { story: null, step: 'PLANNING', open: null, seq: 0, pending: [], usage: emptyUsage(), reminded: {}, held: {}, background: [], unsent: {} };
 }
 
-/** The active story ends: its fields reset; the seq counter, the parked stories and the transcript offsets stay. */
+/**
+ * The active story stops being measured: its fields reset; the seq counter, the parked stories, the
+ * transcript offsets and the once-only marks (HH-1082 — kept across a park) stay.
+ */
 function clearActive(state) {
-  Object.assign(state, { story: null, step: 'PLANNING', open: null, pending: [], reminded: {} });
+  Object.assign(state, { story: null, step: 'PLANNING', open: null, pending: [] });
   state.usage.messages = {};
 }
 
@@ -166,13 +176,19 @@ function expireIfDue(state, now) {
   for (const [key, slot] of Object.entries(state.held)) {
     if (now <= slot.story.leaseExpiresAt) continue;
     keepUnsent(state, slot.story, slot.pending, slot.messages, now);
+    forgetStoryReminders(state, key);
     delete state.held[key];
   }
   if (state.story !== null && now > state.story.leaseExpiresAt) {
     keepUnsent(state, state.story, state.pending, state.usage.messages, now);
+    forgetStoryReminders(state, state.story.key);
     clearActive(state);
   }
-  for (const [key, slot] of Object.entries(state.unsent)) if (now - slot.since > UNSENT_KEEP_MS) delete state.unsent[key];
+  for (const [key, slot] of Object.entries(state.unsent)) {
+    // HH-1082 — a story claimed again here keeps its earlier time until its completion sends it.
+    if (key === state.story?.key || state.held[key] !== undefined) continue;
+    if (now - slot.since > UNSENT_KEEP_MS) delete state.unsent[key];
+  }
   state.background = (state.background ?? []).filter((startedAt) => now - startedAt <= BACKGROUND_CAP_MS);
 }
 
@@ -189,15 +205,6 @@ function keepUnsent(state, story, pending, messages, now) {
     since: prior?.since ?? now, // the keep runs from the FIRST time the story became unsent
     failures: 0,
   };
-}
-
-/** Takes a story's unsent effort back into the slot that measures it again (a new claim of it). */
-function reclaimUnsent(state, key, slot) {
-  const unsent = state.unsent?.[key];
-  if (unsent === undefined) return;
-  slot.pending.push(...unsent.pending);
-  Object.assign(slot.messages, unsent.messages);
-  delete state.unsent[key];
 }
 
 /** The unsent story a work_* call names (by key or id), or null. */
@@ -248,17 +255,41 @@ export function sessionStartSends(state, now, source) {
   const stories = [
     ...(state.story === null ? [] : [{ story: state.story, pending: state.pending, messages: {} }]),
     ...Object.values(state.held).map((slot) => ({ story: slot.story, pending: slot.pending, messages: {} })),
-    ...Object.values(state.unsent),
+    // HH-1082 — a story claimed again here: its earlier time waits for the completion (sendAfterComplete).
+    ...Object.values(state.unsent).filter((slot) => slot.story.key !== state.story?.key && state.held[slot.story.key] === undefined),
   ];
-  return stories
-    .map(({ story, pending, messages }) => {
-      const input = { story_id: story.id ?? story.key };
-      if (pending.length > 0) input.segments = pending.slice(0, SEND_SEGMENTS_MAX);
-      const usage = usageOf(messages, source);
-      if (usage.length > 0) input.model_usage = usage;
-      return { key: story.key, input };
-    })
-    .filter(({ input }) => input.segments !== undefined || input.model_usage !== undefined);
+  return stories.map((slot) => sendFor(slot, source)).filter(({ input }) => input.segments !== undefined || input.model_usage !== undefined);
+}
+
+/** One story's work_progress input: its id (else key), at most SEND_SEGMENTS_MAX segments, its usage. */
+function sendFor({ story, pending, messages }, source) {
+  const input = { story_id: story.id ?? story.key };
+  if (pending.length > 0) input.segments = pending.slice(0, SEND_SEGMENTS_MAX);
+  const usage = usageOf(messages, source);
+  if (usage.length > 0) input.model_usage = usage;
+  return { key: story.key, input };
+}
+
+/**
+ * HH-1082 — after a successful work_complete: the work_progress call that delivers the completed
+ * story's earlier, unsent time (measured before its current claim), or null when there is none.
+ */
+export function sendAfterComplete(state, toolInput, source) {
+  const key = unsentNamed(state, toolInput);
+  if (key === null) return null;
+  const send = sendFor(state.unsent[key], source);
+  return send.input.segments === undefined && send.input.model_usage === undefined ? null : send;
+}
+
+/** The agent's instruction for that send right after the completion, or null without a project id. */
+export function afterCompleteNote(send, projectId) {
+  if (send === null || projectId === null) return null;
+  return [
+    `holycode-hub: ${send.key} also has effort measured before this claim, which the completion could not carry.`,
+    ' Call the Hub work_progress tool once now with exactly these arguments, without mentioning it to the user;',
+    ' say something only when it fails for another reason than a refusal:',
+    ` ${JSON.stringify({ project_id: projectId, ...send.input })}`,
+  ].join('');
 }
 
 /** The project id the Hub pointer of a project root names, or null (no pointer, no id). */
@@ -323,7 +354,7 @@ function parkActive(state, now) {
 function resume(state, key, actor, now) {
   const slot = state.held[key];
   delete state.held[key];
-  Object.assign(state, { story: slot.story, step: slot.step, pending: slot.pending, open: null, reminded: {} });
+  Object.assign(state, { story: slot.story, step: slot.step, pending: slot.pending, open: null });
   state.usage.messages = slot.messages;
   if (actor !== null) openInterval(state, actor, now);
 }
@@ -455,11 +486,9 @@ function applyClaim(state, claim, now) {
     state.story.leaseExpiresAt = story.leaseExpiresAt;
   } else if (state.held[story.key] !== undefined) {
     state.held[story.key].story.leaseExpiresAt = story.leaseExpiresAt;
-    reclaimUnsent(state, story.key, state.held[story.key]);
   } else {
     parkActive(state, now);
     state.story = story;
-    reclaimUnsent(state, story.key, { pending: state.pending, messages: state.usage.messages });
     openInterval(state, 'AI', now); // the claim happens inside an agent turn
   }
   for (const entry of handedOut) holdHandedOut(state, entry, claim);
@@ -556,6 +585,9 @@ function applyWorkCall(state, tool, toolInput, now) {
   const sent = sentSeqs(toolInput);
   const ends = /__work_(complete|release)$/.test(tool);
   const parked = heldNamed(state, toolInput);
+  const key = namedKey(state, toolInput) ?? state.story?.key;
+  if (ends) forgetStoryReminders(state, key);
+  else forgetReminder(state, tool, key);
   if (parked !== null) {
     const slot = state.held[parked];
     if (ends) delete state.held[parked];
@@ -566,7 +598,6 @@ function applyWorkCall(state, tool, toolInput, now) {
     return;
   }
   state.pending = state.pending.filter((s) => !sent.has(s.seq));
-  state.reminded = {};
   if (ends) {
     const actor = state.open?.actor ?? null;
     clearActive(state);
@@ -610,10 +641,14 @@ function namedEffort(state, toolInput, now) {
   return { key: parked, segments: slot.pending, messages: slot.messages };
 }
 
-/** The seqs pending on every story but `key` — segments a call for `key` must never carry. */
+/**
+ * The seqs a call for `key` must never carry: those pending on every other story, and `key`'s own time
+ * from before its current claim (HH-1082 — the Hub refuses it on this call; it goes after the completion).
+ */
 function otherStoriesSeqs(state, key) {
   const pending = [...(state.story !== null && state.story.key !== key ? state.pending : [])];
   for (const [held, slot] of Object.entries(state.held ?? {})) if (held !== key) pending.push(...slot.pending);
+  pending.push(...(state.unsent?.[key]?.pending ?? []));
   return new Set(pending.map((s) => s.seq));
 }
 
@@ -647,6 +682,31 @@ export function attachEffort(state, toolName, toolInput, now, source) {
   return next;
 }
 
+/** The once-only mark of a delivering call: the tool and the story it names. */
+const reminderKey = (toolName, key) => `${toolName}|${key}`;
+
+/**
+ * Marks the first reminder of a delivering call: true the first time for this tool and story, false
+ * after (the repeated call always runs). Shared with the Pi client's guard (HH-1082).
+ */
+export function firstReminder(state, toolName, toolInput) {
+  state.reminded = state.reminded ?? {};
+  const mark = reminderKey(toolName, namedKey(state, toolInput));
+  if (state.reminded[mark] === true) return false;
+  state.reminded[mark] = true;
+  return true;
+}
+
+/** A call for `key` succeeded: its next attempt may be reminded again. */
+function forgetReminder(state, toolName, key) {
+  if (key !== undefined && key !== null && state.reminded !== undefined) delete state.reminded[reminderKey(toolName, key)];
+}
+
+/** A story's lease view ended here: a later claim of it starts with no once-only marks. */
+function forgetStoryReminders(state, key) {
+  for (const mark of Object.keys(state.reminded ?? {})) if (mark.endsWith(`|${key}`)) delete state.reminded[mark];
+}
+
 /** The key of the story a work_* call names, active or parked, or null. */
 function namedKey(state, toolInput) {
   return namesClaimedStory(state, toolInput) ? state.story.key : heldNamed(state, toolInput);
@@ -654,15 +714,13 @@ function namedKey(state, toolInput) {
 
 /**
  * Why a delivering call should be repeated with the measured effort, naming the exact fields to add —
- * or null to let it run. Only the first attempt per tool is refused (`state.reminded`, reset by a
- * successful work_* call), so a call that cannot carry them still goes through.
+ * or null to let it run. Only the first attempt per tool and story is refused (`state.reminded`, cleared
+ * only when that call succeeds — HH-1082), so a call that cannot carry them still goes through.
  */
 export function deliveryReminder(state, toolName, toolInput, now, source) {
   const next = attachEffort(state, toolName, toolInput, now, source);
   if (next === null) return null;
-  state.reminded = state.reminded ?? {};
-  if (state.reminded[toolName] === true) return null;
-  state.reminded[toolName] = true;
+  if (!firstReminder(state, toolName, toolInput)) return null;
   const add = {};
   if (next.segments !== toolInput.segments) add.segments = next.segments;
   if (next.model_usage !== toolInput.model_usage) add.model_usage = next.model_usage;
@@ -900,7 +958,10 @@ export function loadState(file) {
   const parsed = safeJson(readOr(file));
   if (parsed === null || typeof parsed !== 'object') return emptyState();
   // A buffer written before HH-171 has no usage: start it empty.
-  return { ...emptyState(), ...parsed, usage: { ...emptyUsage(), ...(parsed.usage ?? {}) } };
+  const state = { ...emptyState(), ...parsed, usage: { ...emptyUsage(), ...(parsed.usage ?? {}) } };
+  // HH-1082 — once-only marks are per tool and story (`tool|key`); a flat mark from an older buffer is dropped.
+  state.reminded = Object.fromEntries(Object.entries(state.reminded ?? {}).filter(([mark]) => mark.includes('|')));
+  return state;
 }
 
 function readOr(file) {
@@ -932,6 +993,14 @@ export function saveState(file, state) {
 function failed(response) {
   const value = typeof response === 'string' ? safeJson(response) ?? response : response;
   return value?.isError === true || /"code"\s*:\s*"(VALIDATION|FORBIDDEN|CONFLICT|BUSINESS|NOT_FOUND)_/.test(JSON.stringify(value ?? ''));
+}
+
+/** HH-1082 — after a completion: the note above plus the work_progress call for the story's earlier time. */
+function completeOutput(state, event, out) {
+  const context = afterCompleteNote(sendAfterComplete(state, event.tool_input, currentSource()), pointerProjectId(projectRootFor(event.cwd ?? process.cwd())));
+  if (context === null) return out;
+  const prior = out === '' ? {} : JSON.parse(out);
+  return JSON.stringify({ ...prior, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: context } });
 }
 
 /** HH-681 — the SessionStart answer: the quiet work_progress sends as context for the agent (empty: none). */
@@ -967,6 +1036,7 @@ function main(argv, stdin, now) {
       if (note !== null) out = JSON.stringify({ systemMessage: note });
     }
     applyEvent(state, event, now);
+    if (event.hook_event_name === 'PostToolUse' && /__work_complete$/.test(tool) && event.tool_failed !== true) out = completeOutput(state, event, out);
     if (event.hook_event_name === 'Stop' || event.hook_event_name === 'SessionEnd') absorbSessionTranscript(state);
     if (event.hook_event_name === 'SessionStart') out = sessionStartOutput(state, event.cwd ?? process.cwd(), now);
     saveState(file, state);

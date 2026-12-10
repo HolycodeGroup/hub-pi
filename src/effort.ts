@@ -23,13 +23,16 @@ import path from 'node:path';
 
 import {
   absorbTranscript,
+  afterCompleteNote,
   applyEvent,
   attachEffort,
+  firstReminder,
   loadState,
   noteModel,
   pointerProjectId,
   projectRootFor,
   saveState,
+  sendAfterComplete,
   sessionStartNote,
   sessionStartSends,
   stateFileFor,
@@ -176,9 +179,8 @@ export function effortGuardReason(cwd: string, toolName: string, input: Record<s
     return withState(cwd, (state) => {
       const next = attachEffort(state as never, toolName, input, now, "UNKNOWN") as Record<string, unknown> | null;
       if (next === null) return null;
-      state.reminded = state.reminded ?? {};
-      if (state.reminded[toolName] === true) return null;
-      state.reminded[toolName] = true;
+      // HH-1082 — the engine's once-only mark, per tool and story, kept until that call succeeds.
+      if (firstReminder(state as never, toolName, input) !== true) return null;
       const sources = state.usage.piSources ?? {};
       const add: Record<string, unknown> = {};
       if (next.segments !== input.segments) add.segments = next.segments;
@@ -198,6 +200,31 @@ interface SessionStartSend {
   input: { story_id: string; segments?: unknown[]; model_usage?: { model: string; source: string }[] };
 }
 
+/** The engine's work_progress input with each model's usage carrying the source Pi recorded for it. */
+function withPiSources(input: SessionStartSend['input'], sources: Record<string, Source>): SessionStartSend['input'] {
+  return input.model_usage === undefined ? input : { ...input, model_usage: input.model_usage.map((entry) => ({ ...entry, source: sources[entry.model] ?? 'UNKNOWN' })) };
+}
+
+/**
+ * HH-1082 — after a successful work_complete of a story claimed again: the hidden note asking the model
+ * for the one work_progress call that delivers its time from before this claim (which the completion
+ * could not carry; the Hub accepts its completer's late effort), or null. Read after the completion was
+ * recorded. Never throws.
+ */
+export function afterCompleteEffortNote(cwd: string, event: Record<string, unknown>): string | null {
+  if (!isSuccessfulCompletion(event)) return null;
+  try {
+    return withState(cwd, (state) => {
+      const send = sendAfterComplete(state as never, event.tool_input as never, 'UNKNOWN') as SessionStartSend | null;
+      if (send === null) return null;
+      const projectId = pointerProjectId(projectRootFor(cwd) as string) as string | null;
+      return afterCompleteNote({ key: send.key, input: withPiSources(send.input, state.usage.piSources ?? {}) } as never, projectId) as string | null;
+    });
+  } catch {
+    return null;
+  }
+}
+
 /**
  * HH-681 — effort measured in this folder that has not reached the Hub (a story completed from another
  * clone or computer, or simply not sent yet): the hidden note asking the model for one quiet
@@ -209,10 +236,7 @@ export function sessionStartEffortNote(cwd: string, now: number = Date.now()): s
   try {
     return withState(cwd, (state) => {
       const sources = state.usage.piSources ?? {};
-      const sends = (sessionStartSends(state as never, now, 'UNKNOWN') as SessionStartSend[]).map(({ key, input }) => ({
-        key,
-        input: input.model_usage === undefined ? input : { ...input, model_usage: input.model_usage.map((entry) => ({ ...entry, source: sources[entry.model] ?? 'UNKNOWN' })) },
-      }));
+      const sends = (sessionStartSends(state as never, now, 'UNKNOWN') as SessionStartSend[]).map(({ key, input }) => ({ key, input: withPiSources(input, sources) }));
       return sessionStartNote(sends as never, pointerProjectId(projectRootFor(cwd) as string) as string | null) as string | null;
     });
   } catch {

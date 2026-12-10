@@ -2,6 +2,24 @@
 
 The Pi package has its own version line and never shares a release with the Claude Code plugin.
 
+## [0.3.4]
+
+### Changed
+
+- **Code Review findings become stories (HH-1025).** The new `/holycode-hub:code-review-stories` command turns chosen Code Review findings into stories on the Hub, drafting one story per finding. `/holycode-hub:code-review-tickets` keeps working as its old name, with the same steps.
+- **Export tells an external owner it holds the documents only (HH-1029).** When the Hub answers
+  `contents: DOCUMENTS_ONLY`, `/holycode-hub:export` says the organisation is an external one and the
+  artifact files (scope, technologies, constraints, project rules) go to internal Holycode
+  organisations only.
+- **Names replaced are reported (HH-1043).** add-scope, add-bug, process-client-docs, publish-doc,
+  resolve-questions and generate-api-docs read the saved text back when the Hub answers `anonymized`
+  above 0 — the number of personal names, emails and phone numbers it replaced with role labels — and
+  fix any sentence the replacement made unclear, using role labels.
+
+### Fixed
+
+- **A story claimed again after its lease ran out can be verified and completed (HH-1082).** The effort guard no longer asks for time measured before the current claim, which the Hub refuses on verify and complete; that time is sent with one hidden progress call right after the completion. The guard's one-time reminder now holds per call and story.
+
 ## [0.3.3]
 
 ### Fixed
