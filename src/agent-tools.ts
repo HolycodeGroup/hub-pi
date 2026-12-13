@@ -32,6 +32,18 @@ export function subagentArgs(task: string, model: PiContext['model']): string[] 
 export interface SubagentOptions {
   readonly spawn?: SpawnProcess;
   readonly stallMs?: number;
+  /** HH-1094 — each assistant message the helper ends (its JSON `message_end`), for the marked run's token counts. */
+  readonly onUsage?: (cwd: string, message: Record<string, unknown>) => void;
+}
+
+/** HH-1094 — the assistant message a JSON event line ends, or null (anything else, or not JSON). */
+export function endedAssistantMessage(line: string): Record<string, unknown> | null {
+  try {
+    const event = JSON.parse(line) as { type?: unknown; message?: { role?: unknown } | null } | null;
+    return event?.type === 'message_end' && event.message?.role === 'assistant' ? (event.message as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
 }
 
 function runSubagent(task: string, ctx: PiContext, signal: AbortSignal | undefined, options: SubagentOptions): Promise<PiToolResult> {
@@ -51,6 +63,8 @@ function runSubagent(task: string, ctx: PiContext, signal: AbortSignal | undefin
     let stderr = '';
     const feed = lineSplitter((line) => {
       if (tracker.read(line)) lastActivity = Date.now();
+      const message = options.onUsage === undefined ? null : endedAssistantMessage(line);
+      if (message !== null) options.onUsage?.(ctx.cwd, message);
     });
     child.stdout?.on('data', feed);
     child.stderr?.on('data', (chunk) => {

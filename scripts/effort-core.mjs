@@ -74,16 +74,28 @@
 // it. It never sends the claimed story's counts, which belong to that story, not to the plan run, and
 // never a model stored earlier: when the transcript names none it prints `[]`.
 //
+// The usage of a run without a claim (HH-1094): `model` names the model only, so a reverse-engineer
+// run marks its start with `run-mark <marker file>` (the file holds that time only; the buffer keeps
+// the session transcript of the moment) and, before it sends the analysis, `run-usage --since <marker
+// file>` sums the real tokens spent since then: every assistant message of the session transcript and
+// of the sub-agent transcripts that session started (`<session>/subagents/*.jsonl`), plus the
+// transcript a resumed session writes now — keyed by message id, so nothing counts twice. Pi has no
+// transcript files: its extension hands each message of the session and of its helpers to the open run
+// (`absorbRun`). Counts and the model id only, never message text; nothing is sent by the script.
+//
 // CLI: `effort-capture.mjs hook` (reads the hook event JSON on stdin) · `effort-capture.mjs take`
 // (prints the pending segments as a JSON array for the work_* call; `[]` when none) ·
 // `effort-capture.mjs usage` (prints the model usage as a JSON array for `model_usage`; `[]` when none) ·
-// `effort-capture.mjs model` (prints the model in use as a one-entry `model_usage` array; `[]` when unknown).
+// `effort-capture.mjs model` (prints the model in use as a one-entry `model_usage` array; `[]` when unknown) ·
+// `effort-capture.mjs run-mark <file>` (marks a run's start) · `effort-capture.mjs run-usage --since <file>`
+// (prints the run's token usage since that mark as a `model_usage` array; `[]` when none or no mark).
 import { Buffer } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import { StringDecoder } from 'node:string_decoder';
 import { pathToFileURL } from 'node:url';
 
 /** Human time per gap is capped here (away time is not counted). */
@@ -130,7 +142,7 @@ const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 /** A fresh, story-less state. */
 export function emptyState() {
-  return { story: null, step: 'PLANNING', open: null, seq: 0, pending: [], usage: emptyUsage(), reminded: {}, held: {}, background: [], unsent: {} };
+  return { story: null, step: 'PLANNING', open: null, seq: 0, pending: [], usage: emptyUsage(), reminded: {}, held: {}, background: [], unsent: {}, run: null };
 }
 
 /**
@@ -517,6 +529,7 @@ function sentSeqs(toolInput) {
 export function applyEvent(state, event, now) {
   expireIfDue(state, now);
   if (typeof event.transcript_path === 'string') state.usage.transcript = event.transcript_path;
+  noteRunSession(state, event);
   const name = event.hook_event_name;
   const tool = String(event.tool_name ?? '');
   resumeFromBackground(state, event, now);
@@ -761,12 +774,12 @@ const count = (value) => (Number.isInteger(value) && value > 0 ? value : 0);
  * One transcript line's usage — `{ id, counts: [model, input, output, cacheCreation, cacheRead] }`
  * for an assistant message at or after `since` — or null. Only these fields are read.
  */
-export function usageOfLine(line, since) {
+export function usageOfLine(line, since, until = Number.POSITIVE_INFINITY) {
   const entry = safeJson(line);
   const message = entry?.message;
   if (entry?.type !== 'assistant' || message === null || typeof message !== 'object') return null;
   const at = Date.parse(entry.timestamp ?? '');
-  if (Number.isNaN(at) || at < since) return null;
+  if (Number.isNaN(at) || at < since || at > until) return null;
   const { id, model, usage } = message;
   if (typeof id !== 'string' || typeof model !== 'string' || !MODEL_ID.test(model) || usage === null || typeof usage !== 'object') return null;
   return {
@@ -896,6 +909,164 @@ export function noteModel(state, model) {
 export function modelReport(model, source) {
   if (typeof model !== 'string' || !MODEL_ID.test(model)) return [];
   return [{ model, input_tokens: 0, output_tokens: 0, cache_creation_tokens: 0, cache_read_tokens: 0, requests: 0, source }];
+}
+
+// ---- the usage of a run without a claim (HH-1094) ---------------------------------------------
+
+/** A run mark older than this collects nothing more (a reverse-engineer run takes hours, not days). */
+export const RUN_KEEP_MS = 48 * 60 * 60 * 1000;
+/** At most this many messages are kept per run in the buffer (Pi), and this many sub-agent transcripts are read. */
+export const RUN_MESSAGES_MAX = 50_000;
+export const SUBAGENT_TRANSCRIPTS_MAX = 2_000;
+/** Transcripts are read in pieces of this size, so a long one never sits in memory whole. */
+export const RUN_READ_CHUNK_BYTES = 8 * 1024 * 1024;
+
+/** Starts a run at `now`: the session transcript of the moment is kept, the run's messages start empty. */
+export function markRun(state, now) {
+  state.run = { since: now, transcripts: typeof state.usage.transcript === 'string' ? [state.usage.transcript] : [], messages: {} };
+}
+
+/** A shell command that runs this script's `run-mark` (the run's own session is the one that ran it). */
+const RUN_MARK_COMMAND = /effort-capture\.mjs["']?\s+run-mark\b/;
+
+/**
+ * The session that ran `run-mark` is the run's session: its hook names that session's transcript, which
+ * replaces the one the mark took from the buffer (another session of the same checkout may have
+ * written it last). Claude Code only — Pi has no transcript files.
+ */
+export function noteRunSession(state, event) {
+  const command = event?.tool_input?.command;
+  if (event?.hook_event_name !== 'PostToolUse' || typeof command !== 'string' || !RUN_MARK_COMMAND.test(command)) return;
+  if (state.run === null || typeof state.run !== 'object' || typeof event.transcript_path !== 'string') return;
+  state.run.transcripts = [event.transcript_path];
+}
+
+/**
+ * The run's usage was taken (step 7): the buffer stops collecting for it, so it never grows with the
+ * work that follows; the counts already held stay readable for a repeated `run-usage`.
+ */
+export function closeRun(state, now) {
+  if (state.run !== null && typeof state.run === 'object' && state.run.closedAt === undefined) state.run.closedAt = now;
+}
+
+/**
+ * Keeps the usage of each assistant message among `lines` at or after the open run's start (Pi, which
+ * has no transcript files). A run past RUN_KEEP_MS is closed; past RUN_MESSAGES_MAX only known messages update.
+ */
+export function absorbRun(state, lines, now) {
+  const run = state.run;
+  if (run === null || run === undefined || typeof run !== 'object') return;
+  if (now - run.since > RUN_KEEP_MS) {
+    state.run = null;
+    return;
+  }
+  if (run.closedAt !== undefined) return;
+  for (const line of lines) {
+    const usage = usageOfLine(line, run.since);
+    if (usage === null) continue;
+    if (usage.id in run.messages || Object.keys(run.messages).length < RUN_MESSAGES_MAX) run.messages[usage.id] = usage.counts;
+  }
+}
+
+/** The sub-agent transcripts a session transcript `<dir>/<id>.jsonl` started: `<dir>/<id>/subagents/**.jsonl`. */
+export function subagentTranscripts(file) {
+  const found = [];
+  const walk = (dir, depth) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (found.length >= SUBAGENT_TRANSCRIPTS_MAX) return;
+      const full = path.join(dir, entry.name);
+      if (entry.isFile() && entry.name.endsWith('.jsonl')) found.push(full);
+      else if (entry.isDirectory() && depth < 3) walk(full, depth + 1);
+    }
+  };
+  if (typeof file === 'string' && file.endsWith('.jsonl')) walk(path.join(file.slice(0, -'.jsonl'.length), 'subagents'), 0);
+  return found;
+}
+
+/**
+ * Adds each assistant message of a transcript at or after `since` to `into` (keyed by message id: the
+ * last line of a message wins). Read piece by piece; only lines naming an assistant are parsed, and only
+ * their model, id, timestamp and counts are kept. An unreadable transcript adds nothing.
+ */
+export function transcriptUsageSince(file, since, into, until = Number.POSITIVE_INFINITY) {
+  let fd = null;
+  try {
+    fd = openSync(file, 'r');
+    const size = fstatSync(fd).size;
+    // A character split between two pieces is decoded whole (the decoder holds its first bytes back).
+    const decoder = new StringDecoder('utf8');
+    let carry = '';
+    for (let at = 0; at < size; at += RUN_READ_CHUNK_BYTES) {
+      const buffer = Buffer.alloc(Math.min(RUN_READ_CHUNK_BYTES, size - at));
+      readSync(fd, buffer, 0, buffer.length, at);
+      const lines = (carry + decoder.write(buffer)).split('\n');
+      carry = lines.pop() ?? '';
+      keepUsage(lines, since, into, until);
+    }
+    keepUsage([carry + decoder.end()], since, into, until);
+  } catch {
+    // Unreadable or gone: this transcript adds nothing.
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
+}
+
+function keepUsage(lines, since, into, until) {
+  for (const line of lines) {
+    if (!line.includes('"assistant"')) continue;
+    const usage = usageOfLine(line, since, until);
+    if (usage !== null) into[usage.id] = usage.counts;
+  }
+}
+
+/**
+ * The marked start a `run-usage` call counts from, or null: no marker, or one older than RUN_KEEP_MS —
+ * a stale marker of an earlier run (its own mark failed) would count days of unrelated work.
+ */
+export function runSince(marker, now) {
+  const since = marker === null ? null : readRunMarker(marker);
+  return since === null || now - since > RUN_KEEP_MS || since > now ? null : since;
+}
+
+/**
+ * The `model_usage` of a run since `since` (epoch ms): the transcripts the run's mark kept and the one
+ * this session writes now, each with its sub-agent transcripts, plus the messages the buffer holds for
+ * that same run (Pi). Per model, totals of input, output and cache tokens and the requests.
+ */
+export function runUsage(state, since, source) {
+  const messages = {};
+  const run = state.run !== null && typeof state.run === 'object' && state.run.since === since ? state.run : null;
+  if (run !== null) Object.assign(messages, run.messages);
+  const sessions = [...new Set([...(run?.transcripts ?? []), state.usage.transcript].filter((file) => typeof file === 'string'))];
+  for (const session of sessions) {
+    // A closed run counts up to its close, so a repeated run-usage prints the same counts.
+    for (const file of [session, ...subagentTranscripts(session)]) transcriptUsageSince(file, since, messages, run?.closedAt ?? Number.POSITIVE_INFINITY);
+  }
+  return usageOf(messages, source);
+}
+
+/** Writes the marker file of a run started at `now` — that time only. */
+export function writeRunMarker(file, now) {
+  mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+  writeFileSync(file, `${JSON.stringify({ run_started_at: iso(now) })}\n`);
+}
+
+/** The start (epoch ms) a marker file names, or null when it is missing or holds no time. */
+export function readRunMarker(file) {
+  const at = Date.parse(safeJson(readOr(file))?.run_started_at ?? '');
+  return Number.isNaN(at) ? null : at;
+}
+
+/** The marker file after `--since` in a CLI's arguments, or null. */
+export function sinceArgument(argv) {
+  const at = argv.indexOf('--since');
+  return at === -1 || typeof argv[at + 1] !== 'string' || argv[at + 1] === '' ? null : argv[at + 1];
 }
 
 /**
@@ -1062,6 +1233,28 @@ function main(argv, stdin, now) {
     const state = loadState(stateFileFor(process.cwd()));
     return JSON.stringify(modelReport(latestTranscriptModel(state.usage.transcript), currentSource()));
   }
+  if (command === 'run-mark' && typeof argv[1] === 'string' && argv[1] !== '') {
+    const file = stateFileFor(process.cwd());
+    const state = loadState(file);
+    // An earlier run's marker goes first: should this mark fail, step 7 then finds none, never a stale one.
+    rmSync(argv[1], { force: true });
+    writeRunMarker(argv[1], now);
+    markRun(state, now);
+    saveState(file, state);
+    return JSON.stringify({ run_started_at: iso(now) });
+  }
+  if (command === 'run-usage') {
+    const since = runSince(sinceArgument(argv), now);
+    if (since === null) return '[]';
+    const file = stateFileFor(process.cwd());
+    const state = loadState(file);
+    const report = runUsage(state, since, currentSource());
+    if (state.run?.since === since) {
+      closeRun(state, now);
+      saveState(file, state);
+    }
+    return JSON.stringify(report);
+  }
   return '';
 }
 
@@ -1071,6 +1264,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     const stdin = process.argv[2] === 'hook' ? readFileSync(0, 'utf8') : '';
     process.stdout.write(main(process.argv.slice(2), stdin, Date.now()));
   } catch {
-    if (['take', 'usage', 'model'].includes(process.argv[2])) process.stdout.write('[]');
+    if (['take', 'usage', 'model', 'run-usage'].includes(process.argv[2])) process.stdout.write('[]');
+    if (process.argv[2] === 'run-mark') process.stdout.write('{}');
   }
 }

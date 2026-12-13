@@ -60,7 +60,7 @@ import { COMMAND_MESSAGE_TYPE, sendCommand } from '../src/command-dispatch';
 import { commandsToRegister, type PiCommandFile } from '../src/commands';
 import { askTool, subagentTool } from '../src/agent-tools';
 import { copyIntoClaimedWorktree } from '../src/claim-worktree';
-import { afterCompleteEffortNote, claudeToolName, effortGuardReason, forgetSessionModel, recordAssistantUsage, recordEvent, sessionStartEffortNote, type AssistantUsage } from '../src/effort';
+import { afterCompleteEffortNote, claudeToolName, effortGuardReason, forgetSessionModel, recordAssistantUsage, recordEvent, recordRunUsage, sessionStartEffortNote, type AssistantUsage } from '../src/effort';
 import { hubCallRenderer } from '../src/hub-call-render';
 import { piToolName, tagClientKind } from '../src/hub-calls';
 import { applyHubDeltas } from '../src/hub-deltas';
@@ -191,7 +191,8 @@ export default function holycodeHub(pi: PiApi): void {
   const commands = commandsToRegister(path.join(PACKAGE_ROOT, 'commands'), path.join(runtimeDir, 'commands-cache'), !isWorker);
   for (const command of commands) registerHubCommand(pi, command);
 
-  pi.registerTool(subagentTool());
+  // HH-1094 — a helper's tokens count for the marked run (a reverse-engineer run's sub-agents).
+  pi.registerTool(subagentTool({ onUsage: (cwd, message) => recordRunUsage(cwd, piAgentDir(), message as AssistantUsage) }));
   pi.registerTool(askTool());
   pi.registerToolRenderer?.(hubCallRenderer);
   pi.registerMessageRenderer?.(COMMAND_MESSAGE_TYPE, commandMessageRenderer);

@@ -11,7 +11,9 @@
 //                                        HH-700: after a work_complete, the engine's note on effort that
 //                                        did not travel with it
 //   an assistant message ends         → its token counts, as `provider/model`, with how it is paid for;
-//                                        HH-593: and the model in use, also without a claim
+//                                        HH-593: and the model in use, also without a claim;
+//                                        HH-1094: and, while a run is marked, its counts for the run
+//   a helper's message ends           → HH-1094: its counts for the marked run only (holycode_subagent)
 //
 //   session starts (`session_start`)  → the quiet send of unsent effort (HH-681, below)
 //
@@ -22,6 +24,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import {
+  absorbRun,
   absorbTranscript,
   afterCompleteNote,
   applyEvent,
@@ -53,6 +56,8 @@ interface EngineState {
   usage: { messages: Record<string, unknown>; piSources?: Record<string, Source>; model?: string; piModelSource?: Source };
   reminded?: Record<string, boolean>;
   story: unknown;
+  /** HH-1094 — the run marked by `effort-capture.mjs run-mark`, when one is open. */
+  run?: unknown;
 }
 
 function withState<T>(cwd: string, change: (state: EngineState) => T): T {
@@ -123,7 +128,51 @@ export interface AssistantUsage {
  * of a reverse-engineer or adopt-project run (only the model id — never message text).
  */
 export function recordAssistantUsage(cwd: string, agentDir: string, message: AssistantUsage, now: number = Date.now()): void {
-  if (message.role !== 'assistant' || message.usage === undefined || !message.provider || !message.model) return;
+  const usage = usageLine(message, now);
+  if (usage === null) return;
+  const { model, line } = usage;
+  try {
+    withState(cwd, (state) => {
+      absorbTranscript(state as never, [line]);
+      absorbRun(state as never, [line], now);
+      const source = providerSource(agentDir, message.provider as string);
+      if (state.story !== null || isRunOpen(state)) state.usage.piSources = { ...(state.usage.piSources ?? {}), [model]: source };
+      noteModel(state as never, model);
+      // The source belongs to the model only when the model was kept (an id the Hub refuses keeps neither).
+      if (state.usage.model === model) state.usage.piModelSource = source;
+    });
+  } catch {
+    // An unreadable buffer loses this message's counts only.
+  }
+}
+
+/**
+ * HH-1094 — one message of a fresh-context helper (holycode_subagent): its counts go to the marked run
+ * only — never to the claimed story or the model in use, which belong to this session. Never throws.
+ */
+export function recordRunUsage(cwd: string, agentDir: string, message: AssistantUsage, now: number = Date.now()): void {
+  const usage = usageLine(message, now);
+  if (usage === null) return;
+  try {
+    withState(cwd, (state) => {
+      if (!isRunOpen(state)) return;
+      absorbRun(state as never, [usage.line], now);
+      if (isRunOpen(state)) state.usage.piSources = { ...(state.usage.piSources ?? {}), [usage.model]: providerSource(agentDir, message.provider as string) };
+    });
+  } catch {
+    // An unreadable buffer loses this message's counts only.
+  }
+}
+
+/** A run is open from its mark until run-usage closed it (`closedAt`). */
+function isRunOpen(state: EngineState): boolean {
+  const run = state.run as { closedAt?: number } | null | undefined;
+  return run !== null && run !== undefined && run.closedAt === undefined;
+}
+
+/** A Pi assistant message as the transcript line the engine reads (model id and counts only), or null. */
+function usageLine(message: AssistantUsage, now: number): { model: string; line: string } | null {
+  if (message.role !== 'assistant' || message.usage === undefined || !message.provider || !message.model) return null;
   const model = `${message.provider}/${message.model}`;
   const line = JSON.stringify({
     type: 'assistant',
@@ -139,18 +188,7 @@ export function recordAssistantUsage(cwd: string, agentDir: string, message: Ass
       },
     },
   });
-  try {
-    withState(cwd, (state) => {
-      absorbTranscript(state as never, [line]);
-      const source = providerSource(agentDir, message.provider as string);
-      if (state.story !== null) state.usage.piSources = { ...(state.usage.piSources ?? {}), [model]: source };
-      noteModel(state as never, model);
-      // The source belongs to the model only when the model was kept (an id the Hub refuses keeps neither).
-      if (state.usage.model === model) state.usage.piModelSource = source;
-    });
-  } catch {
-    // An unreadable buffer loses this message's counts only.
-  }
+  return { model, line };
 }
 
 /**

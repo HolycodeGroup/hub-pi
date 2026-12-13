@@ -4,7 +4,9 @@
 // repositories this checkout is, so every command knows where it works. The command stubs call this
 // script; it does the file and git work deterministically and prints one JSON object to relay.
 //
-//   origin                 this checkout's `origin` URL with credentials removed (never sent with them)
+//   origin                 this checkout's `origin` URL with credentials removed (never sent with them);
+//                          without one (HH-1098) the exact git steps to add it and the command that
+//                          records the repository afterwards (`follow_up`)
 //   record --id ID         writes the line (init, after project_repository_add answered the id)
 //   resolve                (claim, sync-commands) a pointer without the line: reads the project's
 //                          repositories as JSON on stdin (`project_status` → `project.repositories`,
@@ -95,17 +97,55 @@ export function withRepositoryId(text, id) {
 
 /** This checkout's origin URL without credentials, or null when there is none. */
 export function originUrl(cwd) {
+  const url = gitOutput(cwd, ['remote', 'get-url', 'origin']);
+  return url === null || url === '' ? null : stripCredentials(url);
+}
+
+/** One git answer, trimmed; null when git fails (not a repository, no such ref, git missing). */
+function gitOutput(cwd, args) {
   try {
-    const url = execFileSync('git', ['remote', 'get-url', 'origin'], {
-      cwd,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: GIT_TIMEOUT_MS,
-    }).trim();
-    return url === '' ? null : stripCredentials(url);
+    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: GIT_TIMEOUT_MS }).trim();
   } catch {
     return null;
   }
+}
+
+/** A remote name the follow-up may print as it is (git allows more; anything else gets the generic step). */
+const PLAIN_REMOTE = /^[A-Za-z0-9._-]{1,100}$/;
+/** HH-1098 — the command that records the repository once origin exists: it asks the one yes/no itself. */
+export const RECORD_LATER = '/holycode-hub:sync-commands';
+
+/**
+ * HH-1098 — the exact follow-up for a checkout without an `origin` remote (owner decision 10 Dec: a
+ * local-only repository is not recorded). The link to the project stands; these steps, run later, let
+ * `/holycode-hub:sync-commands` record the repository (its `resolve` asks the one yes/no) without
+ * running init again. `<repository URL>` is the developer's to fill — nothing here guesses it.
+ */
+export function missingOrigin(cwd) {
+  const pushNote = 'The push needs at least one commit: commit your work first.';
+  if (gitOutput(cwd, ['rev-parse', '--is-inside-work-tree']) !== 'true') {
+    return {
+      ok: false,
+      status: 'not-git',
+      reason: 'not a git repository',
+      follow_up: ['git init', 'git remote add origin <repository URL>', 'git push -u origin HEAD', RECORD_LATER],
+      note: pushNote,
+    };
+  }
+  const remotes = (gitOutput(cwd, ['remote']) ?? '').split('\n').filter((name) => name !== '');
+  const committed = gitOutput(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD']) !== null;
+  const rename = remotes.length === 1 && PLAIN_REMOTE.test(remotes[0]);
+  const follow_up = rename
+    ? [`git remote rename ${remotes[0]} origin`, RECORD_LATER]
+    : ['git remote add origin <repository URL>', 'git push -u origin HEAD', RECORD_LATER];
+  return {
+    ok: false,
+    status: 'no-origin',
+    reason: 'no origin remote',
+    remotes,
+    follow_up,
+    ...(rename || committed ? {} : { note: pushNote }),
+  };
 }
 
 function readPointer(cwd) {
@@ -199,7 +239,7 @@ export function main(argv, stdin, cwd) {
   const { command, flags } = parseArgs(argv);
   if (command === 'origin') {
     const url = originUrl(cwd);
-    return url === null ? { ok: false, reason: 'no origin remote' } : { ok: true, url };
+    return url === null ? missingOrigin(cwd) : { ok: true, url };
   }
   if (command === 'record') return record(cwd, flags.id);
   if (command === 'resolve') {
