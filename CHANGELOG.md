@@ -2,6 +2,12 @@
 
 The Pi package has its own version line and never shares a release with the Claude Code plugin.
 
+## [0.3.6]
+
+### Added
+
+- **`/holycode-hub:init` says who sees a new project (HH-1162).** After it creates a project, it prints that at first only you (and your organisation's admins) see it, with the address of the project's Settings → Users where its people are added; never after a join.
+
 ## [0.3.5]
 
 ### Added
