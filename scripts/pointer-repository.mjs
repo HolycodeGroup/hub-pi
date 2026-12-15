@@ -4,7 +4,8 @@
 // repositories this checkout is, so every command knows where it works. The command stubs call this
 // script; it does the file and git work deterministically and prints one JSON object to relay.
 //
-//   origin                 this checkout's `origin` URL with credentials removed (never sent with them);
+//   origin                 this checkout's `origin` URL with credentials and a personal ssh login removed
+//                          (never sent with them; HH-1181 keeps only the generic `git` user);
 //                          without one (HH-1098) the exact git steps to add it and the command that
 //                          records the repository afterwards (`follow_up`)
 //   record --id ID         writes the line (init, after project_repository_add answered the id)
@@ -29,13 +30,24 @@ const HEADER_LINE = /^\*\*[^*]+:\*\*/;
 /** Git never hangs a command (background-work.md — explicit timeouts). */
 const GIT_TIMEOUT_MS = 10_000;
 
+/** HH-1181 — the generic ssh user of GitHub, GitLab, Bitbucket and Azure DevOps: the only one an address keeps. */
+const GENERIC_SSH_USER = 'git';
+/** git's scp-like ssh syntax, `user@host:path` (no scheme). */
+const SCP_LIKE_WITH_USER = /^([^@/:\s]+)@([^@/:\s]+):(.*)$/;
+
 /**
- * A remote URL without credentials: https/git lose user and password, ssh only the password (its user
- * is the login, not a secret), an scp-like `user@host:path` stays as it is.
+ * A remote URL without credentials or a personal login: https/git lose user and password; ssh loses the
+ * password, and its user unless it is exactly `git` (HH-1181 — any other user, e.g. a self-hosted
+ * `ssh://jdoe@host:29418/...`, names a person). An scp-like `git@host:path` stays as it is; with another
+ * user it becomes `ssh://host/path` — the same repository key (the Hub accepts no scp form without a user).
  */
 export function stripCredentials(url) {
   const value = String(url).trim();
-  if (!value.includes('://')) return value;
+  if (!value.includes('://')) {
+    const scp = SCP_LIKE_WITH_USER.exec(value);
+    if (scp === null || scp[1] === GENERIC_SSH_USER) return value;
+    return `ssh://${scp[2]}/${scp[3].replace(/^\/+/, '')}`;
+  }
   let parsed;
   try {
     parsed = new URL(value);
@@ -43,7 +55,7 @@ export function stripCredentials(url) {
     return value.replace(/:\/\/[^/@]*@/, '://');
   }
   parsed.password = '';
-  if (parsed.protocol !== 'ssh:') parsed.username = '';
+  if (parsed.protocol !== 'ssh:' || parsed.username !== GENERIC_SSH_USER) parsed.username = '';
   return parsed.toString().replace(/\/$/, value.endsWith('/') ? '/' : '');
 }
 
@@ -95,7 +107,7 @@ export function withRepositoryId(text, id) {
   return lines.join('\n');
 }
 
-/** This checkout's origin URL without credentials, or null when there is none. */
+/** This checkout's origin URL without credentials or a personal login, or null when there is none. */
 export function originUrl(cwd) {
   const url = gitOutput(cwd, ['remote', 'get-url', 'origin']);
   return url === null || url === '' ? null : stripCredentials(url);

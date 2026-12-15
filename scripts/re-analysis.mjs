@@ -956,8 +956,9 @@ export function openapi(cwd, file) {
 // gives — nothing is read from or sent to the Hub:
 //  - the operations of the legacy OpenAPI description (`--openapi-file`): each must be covered by an endpoint of some
 //    module, matched exactly as the Hub matches them for API_SPEC (no query, final slash or case; every path
-//    parameter one placeholder; with or without a server's base path in front, whose server variables stand for any
-//    one segment). JSON is read whole; YAML without a library — its block mappings, which is how OpenAPI files are
+//    parameter one placeholder, a colon right after a name or parameter literal (`{id}:cancel`); with or without a server's base path
+//    in front, whose server variables stand for any one segment — a variable the address starts with (`{baseUrl}`)
+//    is its scheme and host, no segment). JSON is read whole; YAML without a library — its block mappings, which is how OpenAPI files are
 //    written (a file in flow style is OPENAPI_NOT_READ: convert it to JSON);
 //  - the shared registry the main agent wrote before any sub-agent started (REGISTRY_FILE, or `--registry`): every
 //    module, entity (a legacy table), integration and role it lists — and the screens (routes) and jobs (schedules)
@@ -983,18 +984,26 @@ export const CHECK_NOTES = Object.freeze({
   JOBS_NOT_CHECKED: 'JOBS_NOT_CHECKED',
 });
 
-/** A path as the Hub compares it: no query, no final slash, lower case, every path parameter one placeholder. */
+/**
+ * A path as the Hub compares it: no query, no final slash, lower case, every path parameter one placeholder. A `:name`
+ * parameter follows anything but a letter, digit, `_`, `}` or `>`; a colon right after a name or a parameter is
+ * literal (`/orders/{id}:cancel` keeps `:cancel`, `/flights/:from-:to` has two parameters); `\:` and `::` in a
+ * legacy route are that literal colon.
+ */
 export function comparablePath(value) {
-  const bare = String(value).split(/[?#]/)[0].trim().toLowerCase();
-  const placeholders = bare.replace(/\{[^}]*\}|<[^>]*>|:[a-z_][a-z0-9_]*/g, '{}').replace(/\/{2,}/g, '/');
+  const bare = String(value).split(/[?#]/)[0].trim().toLowerCase().replace(/\\:|::/g, ':');
+  const placeholders = bare.replace(/\{[^}]*\}|<[^>]*>|(?<=^|[^a-z0-9_}>]):[a-z_][a-z0-9_]*/g, '{}').replace(/\/{2,}/g, '/');
   const trimmed = placeholders.replace(/\/+$/, '');
   return trimmed === '' ? '/' : trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
 }
 
 const endpointKey = (method, value) => `${String(method).toUpperCase()} ${comparablePath(value)}`;
 const escapedRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const SCHEME_AND_HOST = /^(?:[a-z][a-z0-9+.-]*|\{[^}/]*\}):\/\/[^/]*/i;
-/** The path part of a server address (`https://host/api/v1` → `/api/v1`), without a final slash. */
+/**
+ * Scheme and host (a server variable allowed in either), or the server variables the address starts with
+ * when `/`, `?`, `#` or nothing follows them (`{baseUrl}`, `{baseUrl}/v2`). */
+const SCHEME_AND_HOST = /^(?:(?:[a-z][a-z0-9+.-]*|\{[^}/]*\}):\/\/[^/]*|(?:\{[^}/]*\})+(?=[/?#]|$))/i;
+/** The path part of a server address (`https://host/api/v1` → `/api/v1`, `{baseUrl}` → none), without a final slash. */
 const basePathOf = (url) => url.replace(SCHEME_AND_HOST, '').split(/[?#]/)[0].replace(/\/+$/, '');
 const uniqueBasePaths = (urls) => [...new Set(urls.map(basePathOf).filter((p) => p !== ''))];
 

@@ -12,11 +12,18 @@ const RUN_TIMEOUT_MS = 15_000;
 /** Runs one program without a shell, `input` on its standard input. Never rejects. */
 export type Runner = (command: string, args: readonly string[], input?: string) => Promise<{ code: number; stdout: string }>;
 
+/**
+ * HH-1179 — a store's outcome: STORED (read back exactly), REFUSED (the store command failed, so any
+ * earlier entry is untouched) or UNVERIFIED (the store ran but the read-back differed: the entry may
+ * have been replaced).
+ */
+export type KeychainStore = 'STORED' | 'REFUSED' | 'UNVERIFIED';
+
 export interface Keychain {
   /** The store's name, for the developer's line ("the macOS Keychain"). */
   readonly name: string;
-  /** Stores the key and reads it back; true only when the store holds exactly this key. */
-  store(provider: string, key: string): Promise<boolean>;
+  /** Stores the key and reads it back; STORED only when the store holds exactly this key. */
+  store(provider: string, key: string): Promise<KeychainStore>;
   /** The command (without Pi's leading `!`) that prints the stored key. */
   readCommand(provider: string): string;
   /** Deletes the provider's key; true when one was deleted. */
@@ -59,11 +66,11 @@ export const spawnRunner: Runner = (command, args, input) =>
   });
 
 /** Stores, then reads back through the same command Pi will run. */
-async function storeAndCheck(run: Runner, store: () => Promise<{ code: number }>, read: readonly string[], key: string): Promise<boolean> {
-  if ((await store()).code !== 0) return false;
+async function storeAndCheck(run: Runner, store: () => Promise<{ code: number }>, read: readonly string[], key: string): Promise<KeychainStore> {
+  if ((await store()).code !== 0) return 'REFUSED';
   const [command, ...args] = read;
   const back = await run(command as string, args);
-  return back.code === 0 && back.stdout.trim() === key;
+  return back.code === 0 && back.stdout.trim() === key ? 'STORED' : 'UNVERIFIED';
 }
 
 function macKeychain(run: Runner): Keychain {
@@ -124,4 +131,24 @@ export function keychainFor(platform: NodeJS.Platform, run: Runner = spawnRunner
   if (platform === 'win32') return windowsCredentialManager(run);
   if (platform === 'linux') return linuxSecretService(run);
   return null;
+}
+
+/** HH-1179 — whether this Linux is WSL, where the Windows Credential Manager cannot be reached. */
+export function isWsl(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.WSL_DISTRO_NAME !== undefined || env.WSL_INTEROP !== undefined;
+}
+
+/**
+ * HH-1179 — why no keychain took the key and how to make one work on this platform, for the question
+ * before a key goes to Pi's credential file and for the line when nothing was stored.
+ */
+export function keychainHint(platform: NodeJS.Platform, wsl: boolean): string {
+  const again = 'then run /holycode-hub:models add again.';
+  if (platform === 'darwin') return `The macOS Keychain did not take the key (it should work here): unlock your login keychain (security unlock-keychain), ${again}`;
+  if (platform === 'win32') return `The Windows Credential Manager did not take the key (it should work here): check that Windows PowerShell (powershell.exe) runs for your account, ${again}`;
+  if (platform === 'linux' && wsl) {
+    return `WSL cannot reach the Windows Credential Manager. To use a keychain, install secret-tool (libsecret-tools on Debian/Ubuntu) and run a Secret Service such as gnome-keyring inside WSL, unlocked, ${again}`;
+  }
+  if (platform === 'linux') return `No Secret Service keyring answered. To use one, install secret-tool (libsecret-tools on Debian/Ubuntu, libsecret on Fedora/Arch) and run a Secret Service such as gnome-keyring, unlocked in this session, ${again}`;
+  return `Pi has no system keychain on ${platform}.`;
 }

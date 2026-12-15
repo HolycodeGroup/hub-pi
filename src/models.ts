@@ -5,8 +5,10 @@
 // HH-609 — `add` asks for a key provider's key itself, without showing it, and stores it in the
 // operating system's credential store (macOS Keychain, Windows Credential Manager, Linux Secret
 // Service). Pi's auth.json then holds only the `!command` that reads it, which Pi runs when the key is
-// first needed. Where no keychain works, the key goes to Pi's own credential file with one warning
-// line. Nothing here prints, logs or sends a key, and no project file ever holds one.
+// first needed. HH-1179 — where no keychain works, the developer is asked whether to keep the key in
+// Pi's own credential file or store nothing (with how to make the keychain work on this platform);
+// a run without a dialog stores nothing. Nothing here prints, logs or sends a key, and no project file
+// ever holds one.
 //
 //   /holycode-hub:models                         the usable models, the one in use, each one's tier
 //   /holycode-hub:models add [preset]            a preset (or any provider in Pi's catalogue), then a
@@ -21,7 +23,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import path from 'node:path';
 
 import { writeAuthKey } from './auth-file';
-import { keychainFor, validKey, validProviderId, type Keychain } from './keychain';
+import { isWsl, keychainFor, keychainHint, validKey, validProviderId, type Keychain, type KeychainStore } from './keychain';
 import type { PiApi, PiContext, PiModel } from './pi-types';
 import { readRecommended, tierOf, trailingSegment, type RecommendedList } from './recommended-models';
 import { askSecret } from './secret-input';
@@ -189,9 +191,12 @@ export interface ModelsDeps {
   readonly packageRoot: string;
   /** HH-609 — the credential store; null: none on this machine. Defaults to this platform's. */
   readonly keychain?: Keychain | null;
+  /** HH-1179 — the platform the keychain hint is written for. Defaults to this one. */
+  readonly platform?: NodeJS.Platform;
 }
 
-const keychainOf = (deps: ModelsDeps): Keychain | null => (deps.keychain === undefined ? keychainFor(process.platform) : deps.keychain);
+const platformOf = (deps: ModelsDeps): NodeJS.Platform => deps.platform ?? process.platform;
+const keychainOf = (deps: ModelsDeps): Keychain | null => (deps.keychain === undefined ? keychainFor(platformOf(deps)) : deps.keychain);
 
 /** The whole /holycode-hub:models command. Every outcome is one notice; nothing throws. */
 export async function runModelsCommand(pi: PiApi, args: string, ctx: PiContext, deps: ModelsDeps): Promise<void> {
@@ -286,39 +291,68 @@ async function addModel(ctx: PiContext, presetId: string | undefined, deps: Mode
   if (key !== undefined) return storeKey(ctx, provider as string, key, deps);
   // Print mode, or a Pi without the TUI prompt: Pi's own /login asks for the key with hidden input.
   if (!ctx.hasUI || ctx.ui.custom === undefined) {
-    return say(`Run /login ${provider} and choose "API key": Pi asks for the key with hidden input and keeps it in its own credential file (~/.pi/agent/auth.json). Then /holycode-hub:models to pick the model and /holycode-hub:models test to check it.`);
+    return say(`Run /login ${provider} and choose "API key": Pi asks for the key with hidden input and keeps it in its own credential file (~/.pi/agent/auth.json). To keep it in the system keychain instead, run /holycode-hub:models add ${provider} in Pi's interactive mode. Then /holycode-hub:models to pick the model and /holycode-hub:models test to check it.`);
   }
 }
 
 const AFTER_KEY = 'Then /holycode-hub:models to pick the model (/reload first if it is not listed) and /holycode-hub:models test to check it.';
 
 /**
+ * HH-1179 — the developer's answer before a key goes to Pi's credential file because no keychain took
+ * it: true only for a yes in Pi's dialog. A run without a dialog (print / JSON mode) never writes the
+ * file on its own — storing silently is what this question replaces.
+ */
+export async function fileFallbackAllowed(ctx: PiContext, provider: string, authFile: string, hint: string): Promise<boolean> {
+  if (!ctx.hasUI) return false;
+  return ctx.ui.confirm(
+    `No system keychain for the ${provider} key`,
+    `${hint}\n\nStore the key in Pi's credential file ${authFile} instead (readable by you only)? No stores nothing.`,
+  );
+}
+
+/**
  * HH-609 — keeps the key in the keychain and points Pi's credential at it; without a keychain, keeps
- * it in Pi's credential file with one warning line. The key itself is never part of a message.
+ * it in Pi's credential file only when the developer says so (HH-1179). The key is never part of a message.
  */
 async function storeKey(ctx: PiContext, provider: string, key: string, deps: ModelsDeps): Promise<void> {
   const say = (message: string, level: 'info' | 'warning' | 'error' = 'info') => ctx.ui.notify(message, level);
+  const notStored = (error: unknown) => say(`The key for ${provider} was not stored: ${error instanceof Error ? error.message : String(error)}`, 'error');
   if (!validProviderId(provider)) return say(`"${provider}" is not a provider id.`, 'error');
   if (!validKey(key)) return say('That is not an API key (8–512 characters, no spaces, quotes or backslashes). Nothing was stored.', 'error');
   const authFile = path.join(deps.agentDir, 'auth.json');
   const keychain = keychainOf(deps);
   // Pi keeps a resolved key for the life of its process: a replaced key takes effect after a restart.
   const restart = authEntryExists(deps.agentDir, provider) ? ` ${provider} already had a key: restart Pi so this session uses the new one.` : '';
-  let inKeychain = false;
+  let outcome: KeychainStore | null = null;
   try {
-    inKeychain = keychain !== null && (await keychain.store(provider, key));
-    if (inKeychain) {
+    outcome = keychain === null ? null : await keychain.store(provider, key);
+    if (outcome === 'STORED') {
       await writeAuthKey(deps.agentDir, provider, `!${keychain!.readCommand(provider)}`);
       return say(`The key for ${provider} is in ${keychain!.name}; Pi reads it from there at start (${authFile} holds only the command that reads it).${restart} ${AFTER_KEY}`);
     }
-    // A store that failed its read-back may have left an entry behind; the file now holds the key.
-    if (keychain !== null) await keychain.remove(provider).catch(() => false);
+  } catch (error) {
+    if (outcome === 'STORED') await keychain!.remove(provider).catch(() => false);
+    return notStored(error);
+  }
+  // HH-1179 — only a store that ran but failed its read-back may have replaced an entry: that one is
+  // removed. A REFUSED store left the keychain as it was, so a previous key there keeps working.
+  const unverifiedRemoved = outcome === 'UNVERIFIED' && (await keychain!.remove(provider).catch(() => false));
+  const hint = keychainHint(platformOf(deps), isWsl());
+  if (!(await fileFallbackAllowed(ctx, provider, authFile, hint))) return say(`${nothingStoredLine(provider, restart !== '', unverifiedRemoved, keychain)} ${hint}`, 'warning');
+  try {
     await writeAuthKey(deps.agentDir, provider, key);
   } catch (error) {
-    if (inKeychain) await keychain!.remove(provider).catch(() => false);
-    return say(`The key for ${provider} was not stored: ${error instanceof Error ? error.message : String(error)}`, 'error');
+    return notStored(error);
   }
-  say(`No system keychain is available here — the key for ${provider} is in Pi's credential file ${authFile} (readable by you only).${restart} ${AFTER_KEY}`, 'warning');
+  // The file now holds the key itself, so an earlier keychain entry for the provider is stale.
+  if (outcome === 'REFUSED') await keychain!.remove(provider).catch(() => false);
+  say(`The key for ${provider} is in Pi's credential file ${authFile} (readable by you only), as you chose.${restart} ${AFTER_KEY}`);
+}
+
+/** HH-1179 — the line for a No: nothing changed, unless an unverified keychain entry had to go. */
+function nothingStoredLine(provider: string, hadKey: boolean, unverifiedRemoved: boolean, keychain: Keychain | null): string {
+  if (unverifiedRemoved) return `Nothing was stored for ${provider}; ${keychain!.name} did not hold the key it was given, so its entry for ${provider} was deleted — add the key again.`;
+  return hadKey ? `Nothing was stored for ${provider}; your previous ${provider} key is unchanged.` : `Nothing was stored for ${provider}.`;
 }
 
 /** Whether Pi's auth.json holds a credential for `provider` (only the entry's presence is read). */

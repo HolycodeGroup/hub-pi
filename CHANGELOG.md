@@ -2,6 +2,28 @@
 
 The Pi package has its own version line and never shares a release with the Claude Code plugin.
 
+## [0.3.7]
+
+### Added
+
+- **Re-render a reverse-engineered project's documents (HH-1159).** `/holycode-hub:reverse-engineer --rerender` renders the project's documents again from the analysis the Hub kept, from a new analysis when a path to the legacy code follows, and API_SPEC from a legacy OpenAPI file with `--openapi-file <file>` — the backlog and the questions stay as they are. It reports per document the sections updated, added, held as a proposal and kept, with the link where an Owner reviews each proposal, following the Hub's new `reverse-engineering-rerender` checklist; the command stays within its 8 KB budget.
+
+### Fixed
+
+- **The coverage check before a reverse-engineer send matches legacy OpenAPI operations correctly (HH-1160).** A server address that is only a variable (`{baseUrl}`) no longer adds a path segment that matched anything, and an action suffix such as `/orders/{id}:cancel` must match an endpoint with the same suffix — the same rules the Hub uses for API_SPEC coverage.
+
+### Security
+
+- **The commands relay a credential refusal (HH-1171, HH-1174).** Every command whose Hub call can refuse text holding
+  a credential shows the Hub's message as it is — field and line — and tells you to remove the secret rather than
+  reword it; the sync command also explains a refused rule that names a person (remove it from the local file, or
+  rename the file, and sync again).
+- **`/holycode-hub:models add` asks before it keeps a key in a file (HH-1179).** When no system keychain takes the key (common on headless Linux and WSL), Pi asks whether to keep it in `~/.pi/agent/auth.json` (readable by you only) or store nothing, and says how to make the keychain work on your platform (for example install `secret-tool` and run a Secret Service such as gnome-keyring). A run without a dialog stores nothing. The developer guide now lists where model keys and the Hub sign-in token are stored.
+- **Repository addresses no longer carry a personal SSH login (HH-1181).** The pointer script keeps an address's SSH
+  user only when it is the generic `git`; any other user (a personal login on a self-hosted server) is dropped before
+  the address is sent to the Hub — `jdoe@host:team/app.git` is sent as `ssh://host/team/app.git`. Finding this
+  checkout among the project's repositories is unchanged.
+
 ## [0.3.6]
 
 ### Added
