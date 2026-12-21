@@ -2,6 +2,13 @@
 
 The Pi package has its own version line and never shares a release with the Claude Code plugin.
 
+## [0.3.8]
+
+### Changed
+
+- **The verify command asks for complete evidence (HH-1275).** It says that a source change needs a passing test, every
+  changed source file a coverage row or a declared reason, and the criteria table one row per acceptance criterion.
+
 ## [0.3.7]
 
 ### Added
