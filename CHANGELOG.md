@@ -2,6 +2,12 @@
 
 The Pi package has its own version line and never shares a release with the Claude Code plugin.
 
+## [0.3.9]
+
+### Changed
+
+- **Client: adopt, reverse engineer and plan say what the Hub did for idea zero (HH-1228).** The Pi commands take the same branches as Claude Code: a reverse engineer whose outputs wait for idea zero ends with "Open Discovery → I0 → Start idea zero from the analysis." and publishes nothing; the "already adopted / reverse engineered" refusal, the re-render and per-repository adopt refusals and a plan whose backlog waits for idea zero are shown from the Hub's guidance, and the command stops.
+
 ## [0.3.8]
 
 ### Changed
