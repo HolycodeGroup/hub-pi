@@ -2,6 +2,14 @@
 
 The Pi package has its own version line and never shares a release with the Claude Code plugin.
 
+## [0.3.10]
+
+### Added
+
+- **`/holycode-hub:adopt-project` reports the suggested stories (HH-1338).** The report ends with how many open stories
+  the Hub marked as suggested — work the AI inferred from your code, labelled "Suggested" on the Backlog until the
+  project owner accepts it — per kind: unfinished features, missing tests, not built yet and foundation.
+
 ## [0.3.9]
 
 ### Changed

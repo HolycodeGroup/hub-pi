@@ -11,7 +11,7 @@
 // add-on — RFC 9728 discovery, dynamic client registration, PKCE S256 and a loopback callback
 // `http://127.0.0.1:<port>/callback` — and keeps the tokens in `<agent dir>/mcp-auth.json` (mode
 // 0600, in the home folder, never in the repository).
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
@@ -80,6 +80,8 @@ export function ensureHubServer(agentDir: string): EnsureOutcome {
   const mode = existsSync(file) ? statSync(file).mode & 0o777 : 0o600;
   const temporary = `${file}.${process.pid}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode });
+  // The umask strips bits from writeFileSync's mode (0o640 becomes 0o600 under umask 0077); chmod is not masked.
+  chmodSync(temporary, mode);
   renameSync(temporary, file);
   return 'added';
 }
